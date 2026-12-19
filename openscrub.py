@@ -37,7 +37,7 @@ from dataclasses import dataclass, asdict
 import cv2
 import numpy as np
 
-VERSION = "1.0.97"
+VERSION = "1.0.98"
 
 # ----------------------------------------------------------------------------
 # OCR backends
@@ -6317,6 +6317,13 @@ def write_report(path, args, state, output_path=None):
                        + [dict(asdict(d), enabled=False, zone_dropped=True)
                           for d in state.get("zdropped", [])]),
     }
+    if state.get("report_rows") is not None:
+        # render from a reviewed report (issue #27): write the review's rows
+        # back VERBATIM — Blur/Keep flags, box/time edits, zone-dropped rows
+        # and row order (the review UI addresses rows by index). Rebuilding
+        # them from the enabled-only render set deleted every "Keep"
+        # decision the moment a render finished.
+        doc["detections"] = state["report_rows"]
     # additive field: audio redaction spans survive report round-trips (the
     # web review stores them here; the render-end rewrite must not drop them)
     aspans = getattr(args, "audio_spans", None)
@@ -8514,9 +8521,15 @@ def run_pipeline(args, cb=None):
     if getattr(args, "from_report", None):
         cb.log(f"[1/2] Loading detections from {args.from_report}")
         dets, rstate, prov = load_report(args.from_report)
+        report_rows = None
         try:
             with open(args.from_report, encoding="utf-8") as _f:
                 _adoc = json.load(_f)
+                # every row, disabled ones included, so the render-end
+                # report rewrite preserves the review (load_report keeps
+                # only the enabled detections — right for RENDERING only)
+                report_rows = (_adoc if isinstance(_adoc, list)
+                               else _adoc.get("detections", []))
                 rstate["audio_suggestions"] = (
                     _adoc.get("audio_suggestions") or [])
                 # keep the transcript through the render-end report
@@ -8557,6 +8570,7 @@ def run_pipeline(args, cb=None):
                  "cum": [tuple(v) for v in rstate["cum"]],
                  "bands": [tuple(v) for v in rstate["bands"]],
                  "detections": dets, "input_sha256": in_sha,
+                 "report_rows": report_rows,
                  "stats": {"scans": 0, "raw_hits": 0, "regions": len(dets),
                            "recalls": 0, "remembered": 0}}
         return run_render(args, state, cb)

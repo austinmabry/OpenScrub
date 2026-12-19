@@ -289,6 +289,44 @@ def test_from_report_respects_edits(chart, tmp_path):
     assert sharp(rr, 0.7, [60, 285, 700, 320]) < 100        # manual honored
 
 
+def test_render_preserves_review_decisions_in_report(chart, tmp_path):
+    """Issue #27: the web renders FROM report.json and the render-end
+    rewrite goes back INTO report.json. It used to rebuild the rows from the
+    enabled-only render set, so every "Keep" decision (and every
+    zone-dropped row) vanished once a render finished, and a re-render
+    blurred what the reviewer had kept. The review must survive verbatim,
+    in order (the review UI addresses rows by index), across renders."""
+    v, _, _ = chart
+    doc = json.load(open(v.replace(".mp4", "_aud.json")))
+    for d in doc["detections"]:
+        if d["text"] == "Henderson":
+            d["enabled"] = False                                  # "Keep"
+    doc["detections"].append({
+        "t_start": 0, "t_end": 1.5, "cbox": [60, 285, 700, 320],
+        "category": "name", "text": "zoned", "confidence": 1.0,
+        "aoff": [0, 0], "last_seen": 0, "enabled": False,
+        "zone_dropped": True})
+    rep = str(tmp_path / "report.json")
+    json.dump(doc, open(rep, "w"))
+    rows_before = json.load(open(rep))["detections"]
+    hend = [d for d in rows_before if d["text"] == "Henderson"][0]["cbox"]
+
+    class Quiet(openscrub.Callbacks):
+        def log(self, m):
+            pass
+    parser = openscrub.build_parser()
+    for n in (1, 2):           # render, then re-render from the rewrite
+        out = str(tmp_path / f"r{n}.mp4")
+        args = parser.parse_args([v, "--from-report", rep, "--report", rep,
+                                  "-o", out])
+        args = openscrub._prep_args(args, parser)
+        openscrub.run_pipeline(args, Quiet())
+        after = json.load(open(rep))
+        assert after["detections"] == rows_before
+        assert after["provenance"]["output_sha256"]       # still refreshed
+        assert sharp(out, 0.7, hend) > 500                 # Keep honoured
+
+
 def test_ignore_region(tmp_path):
     v = make_video(str(tmp_path / "ign.mp4"),
                    [(150, "Patient: Maria Gonzalez"),
