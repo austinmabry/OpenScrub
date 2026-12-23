@@ -32,12 +32,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import dataclasses
 from dataclasses import dataclass, asdict
 
 import cv2
 import numpy as np
 
-VERSION = "1.0.98"
+VERSION = "1.0.99"
 
 # ----------------------------------------------------------------------------
 # OCR backends
@@ -1166,6 +1167,30 @@ def detect_phi(words, lines, t, offset, namer, mrn_re, custom_res=(),
         add(box, "address", " / ".join(parts_text), 0.9)
 
     return dets
+
+
+# Structured recognizers that run BEFORE the generic API-key patterns in
+# detect_phi's word loop and so take their strings away from "apikey".
+_APIKEY_SHAPED = ("crypto", "bank", "passport")
+
+
+def keep_selected(found, cats):
+    """Keep only detections in the job's categories — WITHOUT un-blurring
+    what "apikey" alone used to catch. crypto/bank/passport are checked
+    first so a wallet address or IBAN gets its precise label, but they are
+    NOT default categories: a job with API keys selected and crypto not
+    (the CLI default) dropped a valid ETH/BTC address that the API-key
+    pattern matched and blurred before those recognizers existed. Such a
+    detection is kept and labelled "apikey" — fail closed."""
+    out = []
+    for d in found:
+        if d.category in cats:
+            out.append(d)
+        elif (d.category in _APIKEY_SHAPED and "apikey" in cats
+              and (RE_APIKEY.search(d.text)
+                   or RE_APIKEY_GENERIC.search(d.text))):
+            out.append(dataclasses.replace(d, category="apikey"))
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -7874,7 +7899,7 @@ def run_scan(args, cb=None):
                 lines = group_lines(words)
                 found = detect_phi(words, lines, t, (cx, cy), namer, mrn_re,
                                    custom_res, phrases)
-                found = [d for d in found if d.category in cats]
+                found = keep_selected(found, cats)
             else:
                 words, found = [], []   # detector-only scan: no text pass
 

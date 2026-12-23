@@ -3,6 +3,7 @@
 For this tool a regression is not a bug, it's a PHI leak — these tests are
 the gate for any change."""
 
+import inspect
 import json
 import os
 import re
@@ -3157,6 +3158,37 @@ def test_structured_recognizers_checksums():
     assert cats.count("bank") == 2, cats       # IBAN + routing
     assert cats.count("crypto") == 2, cats     # ETH + BTC
     assert cats.count("passport") == 1, cats
+
+
+def test_unselected_structured_category_still_blurs_as_apikey():
+    """crypto/bank/passport run BEFORE the API-key patterns and take their
+    strings, but they are not default categories. A job with API keys
+    selected and crypto not (the CLI default) used to DROP a valid wallet
+    address that the API-key pattern had blurred before those recognizers
+    existed — a fail-open hole. keep_selected keeps it as "apikey"."""
+    eth = "0x52908400098527886E0F7030069857D2E4169EE7"
+    btc = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+    words = [(eth, (0, 0, 100, 10), 0.9), (btc, (0, 20, 100, 30), 0.9),
+             ("021000021", (0, 40, 100, 50), 0.9)]      # ABA: not key-shaped
+    dets = openscrub.detect_phi(words, [], 0.0, (0, 0), None, None)
+    assert sorted(d.category for d in dets) == ["bank", "crypto", "crypto"]
+
+    def kept(cats):
+        return sorted((d.category, d.text)
+                      for d in openscrub.keep_selected(dets, set(cats)))
+
+    default = set(openscrub.build_parser().parse_args(["x.mp4"])
+                  .categories.split(","))
+    assert "apikey" in default and "crypto" not in default
+    assert kept(default) == [("apikey", eth), ("apikey", btc)]
+    assert kept({"crypto"}) == [("crypto", eth), ("crypto", btc)]
+    assert kept({"crypto", "apikey"}) == [("crypto", eth), ("crypto", btc)]
+    assert kept({"bank"}) == [("bank", "021000021")]
+    assert kept({"name"}) == []          # neither selected: stays inert
+    # the scan's text pass must go through it, not a bare category filter
+    src = inspect.getsource(openscrub.run_scan)
+    assert "keep_selected(found, cats)" in src
+    assert "if d.category in cats]" not in src
 
 
 def test_speech_suggestions_from_word_stream():
