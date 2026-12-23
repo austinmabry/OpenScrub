@@ -181,8 +181,10 @@ Key classes/functions (locate with grep, line numbers drift):
   Nano (XNO, Blake2b-40 checksum);
   `passport` = MRZ lines (unspaced uppercase runs with >=4 '<'
   fillers). Word-loop order: card -> bank -> crypto -> passport ->
-  apikey (crypto/IBAN strings match the generic apikey pattern, so they
-  must be checked FIRST). detect_phi emits them always; run_scan's
+  apikey (most wallet addresses match the generic apikey pattern, so the
+  structured checks must run FIRST to get the precise label; IBANs,
+  routing numbers, BICs and MRZ lines do NOT match it — too short, or
+  contain '<' — so bank/passport have no apikey fallback). detect_phi emits them always; run_scan's
   `keep_selected(found, cats)` keeps them inert unless selected — EXCEPT
   (v1.0.99) when "apikey" IS selected and the text matches RE_APIKEY/
   RE_APIKEY_GENERIC: then the detection is kept, relabelled "apikey".
