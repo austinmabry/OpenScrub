@@ -192,6 +192,83 @@ def test_real_model_reads_underscored_identifiers():
         [[w[0] for w in r] for r in [words] + words.alt]
 
 
+# ------------------------------------------- issue #29, PaddleOCR (NVIDIA image)
+
+def _paddle(result, reread=None, word_boxes=True):
+    """A PaddleBackend around a fake pipeline (paddleocr isn't a test
+    dependency)."""
+    be = object.__new__(openscrub.PaddleBackend)
+    be.v3, be._word_boxes, be.device = True, word_boxes, "cpu"
+
+    class Pipe:
+        def predict(self, frame, **kw):
+            if kw and not word_boxes:
+                raise TypeError("unexpected keyword 'return_word_box'")
+            return [result]
+    be.ocr, be._rec = Pipe(), reread
+    return be
+
+
+def _quad(x1, y1, x2, y2):
+    return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+
+def test_paddle_rereads_a_clipped_underscore():
+    frame = np.full((120, 700, 3), 255, np.uint8)
+    cv2.rectangle(frame, (110, 48), (120, 54), (0, 0, 0), -1)  # below box
+    asked = []
+
+    def rec(crops, **kw):
+        asked.extend(c.shape[:2] for c in crops)
+        txt = "demo_key_0a1b2c3d4e5f6g7h8i9j0k1m"
+        yield {"rec_text": (txt, [len(txt), [list(txt)],
+                                  [list(range(len(txt)))], ["en&num"]]),
+               "rec_score": 0.98}
+    be = _paddle({"rec_texts": ["demo key 0a1b2c3d4e5f6g7h8i9j0k1m"],
+                  "rec_scores": [0.97],
+                  "rec_polys": [_quad(60, 20, 600, 50)]}, rec)
+    words = openscrub.read_adaptive(be, frame)
+    assert [w[0] for w in words] == ["demo", "key", "0a1b2c3d4e5f6g7h8i9j0k1m"]
+    assert asked == [(39, 540)]
+    hits = [d for d in _detect(words) if d.category == "apikey"]
+    assert hits and hits[0].cbox[0] <= 60 and hits[0].cbox[2] >= 599
+    # a recognizer that can't re-read is switched off, never a failed scan
+    be._rec = lambda crops, **kw: 1 / 0
+    words = openscrub.read_adaptive(be, frame)
+    assert len(words) == 3 and words.alt == [] and be._rec is None
+
+
+def test_paddle_word_boxes_follow_the_real_positions():
+    """'WWWWWW iiiiii': equal character counts, very different widths. The
+    old split by character count put the boundary far from the real gap
+    and left the end of the wide word uncovered."""
+    line = _quad(0, 10, 400, 40)
+    be = _paddle({"rec_texts": ["WWWWWW iiiiii"], "rec_scores": [0.9],
+                  "rec_polys": [line],
+                  "text_word": [["WWWWWW", " ", "iiiiii"]],
+                  "text_word_region": [[_quad(6, 10, 294, 40),
+                                        _quad(300, 10, 308, 40),
+                                        _quad(318, 10, 394, 40)]]})
+    a, b = be.read(np.full((60, 420, 3), 255, np.uint8))
+    assert a[0] == "WWWWWW" and a[1][0] == 0 and 300 <= a[1][2] <= 318
+    assert b[0] == "iiiiii" and 294 <= b[1][0] <= 310 and b[1][2] == 400
+
+
+def test_paddle_without_word_positions_widens_its_estimate():
+    be = _paddle({"rec_texts": ["Robert Henderson"], "rec_scores": [0.9],
+                  "rec_polys": [_quad(0, 10, 256, 40)]}, word_boxes=False)
+    be._word_boxes = True                 # discovers the missing feature
+    a, b = be.read(np.full((60, 420, 3), 255, np.uint8))
+    assert be._word_boxes is False
+    # by character count the boundary is x=112; both sides reach past it
+    assert a[1][2] >= 112 + 17 and b[1][0] <= 112 - 17
+    assert a[1][0] == 0 and b[1][2] == 256
+    # tokens that don't spell the line are not trusted either
+    odd = openscrub.PaddleBackend._split_line(
+        "Robert Henderson", (0, 10, 256, 40), 0.9, [("Rob", 0, 20)])
+    assert [w[1] for w in odd] == [a[1], b[1]]
+
+
 # ---------------------------------------------------------------- issue #30
 
 BOX = (200, 90, 470, 125)

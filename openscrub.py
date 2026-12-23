@@ -57,6 +57,26 @@ class OcrBackend:
     def read(self, frame):
         raise NotImplementedError
 
+    # extra crop below a line, as a fraction of its height: DB boxes hug
+    # the baseline and cut underscores off, which then read as spaces
+    TALL_FRAC = 0.30
+
+    def _tall_bottom(self, frame, box, boxes):
+        """Bottom edge of a taller crop for this line, or None when nothing
+        is drawn below it. Never reaches into a line underneath."""
+        x1, y1, x2, y2 = box
+        h = y2 - y1
+        yb = min(frame.shape[0], y2 + int(round(self.TALL_FRAC * h)))
+        for bx1, by1, bx2, _by2 in boxes:
+            if by1 > y1 + 0.5 * h and bx1 < x2 and bx2 > x1:
+                yb = min(yb, max(y2, by1))
+        if yb - y2 < 2:
+            return None
+        strip = frame[y2:yb, x1:x2]
+        # an underscore cut in half already shows below the crop edge; flat
+        # background carries no ink and costs no second inference
+        return yb if int(np.ptp(strip, axis=1).max()) >= 16 else None
+
 
 # OCR returns typographic look-alikes for the separators every structured
 # pattern expects: en/em dashes, Unicode hyphens and minus signs for "-",
@@ -168,25 +188,70 @@ class PaddleBackend(OcrBackend):
             # PaddleOCR 2.x: legacy API
             self.ocr = PaddleOCR(use_angle_cls=False, lang="en",
                                  show_log=False, use_gpu=(self.device == "gpu"))
+        # Both are optional extras of newer pipelines, switched off (once,
+        # loudly) if this PaddleOCR version doesn't have them.
+        self._word_boxes = self.v3
+        self._rec = None
+        if self.v3:
+            try:
+                self._rec = self.ocr.paddlex_pipeline.text_rec_model
+            except Exception as e:
+                self._no_reread(e)
+        else:
+            self._no_reread(RuntimeError("PaddleOCR 2.x"))
+
+    def _no_reread(self, e):
+        self._rec = None
+        print("      NOTE: this PaddleOCR version can't re-read a line "
+              "(%s: %s) — underscores may be missed, so patterns that "
+              "depend on them can miss too." % (type(e).__name__,
+                                                str(e)[:120]))
+
+    def _predict(self, frame):
+        if self._word_boxes:
+            try:
+                return list(self.ocr.predict(frame, return_word_box=True)
+                            or [])
+            except Exception as e:
+                # also covers a real inference failure: the plain call
+                # below then raises it for the caller to handle
+                self._word_boxes = False
+                print("      NOTE: PaddleOCR word positions unavailable "
+                      "(%s) — using wider estimated word boxes."
+                      % type(e).__name__)
+        return list(self.ocr.predict(frame) or [])
 
     def _lines(self, frame):
-        """Yield (text, x1, y1, x2, y2, conf) line-level results, either API."""
+        """Yield (text, x1, y1, x2, y2, conf, spans) line-level results,
+        either API. spans: [(token, x_start, x_end), ...] when the pipeline
+        reports where each token sits, else None."""
         if self.v3:
-            results = self.ocr.predict(frame)
-            for res in results or []:
+            for res in self._predict(frame):
                 texts = res.get("rec_texts") or []
-                scores = res.get("rec_scores") or []
+                scores = res.get("rec_scores")
                 polys = res.get("rec_polys")
                 boxes = res.get("rec_boxes")
+                toks = res.get("text_word")
+                regs = res.get("text_word_region")
                 for i, txt in enumerate(texts):
-                    conf = float(scores[i]) if i < len(scores) else 1.0
+                    conf = (float(scores[i]) if scores is not None
+                            and i < len(scores) else 1.0)
+                    spans = None
+                    try:
+                        if len(toks[i]) == len(regs[i]):
+                            spans = [(t, float(min(q[0] for q in r)),
+                                      float(max(q[0] for q in r)))
+                                     for t, r in zip(toks[i], regs[i])]
+                    except (TypeError, IndexError, ValueError):
+                        spans = None
                     if polys is not None and i < len(polys):
                         xs = [p[0] for p in polys[i]]
                         ys = [p[1] for p in polys[i]]
-                        yield txt, min(xs), min(ys), max(xs), max(ys), conf
+                        yield (txt, min(xs), min(ys), max(xs), max(ys), conf,
+                               spans)
                     elif boxes is not None and i < len(boxes):
                         b = boxes[i]
-                        yield txt, b[0], b[1], b[2], b[3], conf
+                        yield txt, b[0], b[1], b[2], b[3], conf, spans
         else:
             result = self.ocr.ocr(frame, cls=False)
             if not result or result[0] is None:
@@ -195,24 +260,118 @@ class PaddleBackend(OcrBackend):
                 box, (txt, conf) = line
                 xs = [p[0] for p in box]
                 ys = [p[1] for p in box]
-                yield txt, min(xs), min(ys), max(xs), max(ys), float(conf)
+                yield (txt, min(xs), min(ys), max(xs), max(ys), float(conf),
+                       None)
+
+    @staticmethod
+    def _split_line(txt, box, conf, spans):
+        """One recognized line -> per-word boxes (pure, unit-tested).
+
+        With `spans` each word gets its true x-range. The recognizer
+        reports where a character PEAKS, not its edges, so a word is
+        widened by up to half a line height, but only into the gap beside
+        it. Without usable spans the line is divided by character count,
+        which drifts by up to 0.74 of the font size in proportional fonts
+        (measured: the end of a surname stayed readable), so those boxes
+        are widened further, neighbours or not — fail closed."""
+        x1, y1, x2, y2 = (float(v) for v in box)
+        words = txt.split()
+        if not words:
+            return []
+        h = max(1.0, y2 - y1)
+        placed = []
+        if spans:
+            cur = None
+            for tok, a, b in spans:
+                for piece in re.findall(r"\s+|\S+", tok):
+                    if piece.isspace():
+                        cur = None
+                    elif cur is None:
+                        cur = [piece, a, b]
+                        placed.append(cur)
+                    else:
+                        cur[0] += piece
+                        cur[1], cur[2] = min(cur[1], a), max(cur[2], b)
+        out = []
+        if [p[0] for p in placed] == words:
+            for k, (w, a, b) in enumerate(placed):
+                lo = placed[k - 1][2] if k else x1
+                hi = placed[k + 1][1] if k + 1 < len(placed) else x2
+                wa = min(a, max(lo, a - 0.5 * h)) if k else min(a, x1)
+                wb = (max(b, min(hi, b + 0.5 * h)) if k + 1 < len(placed)
+                      else max(b, x2))
+                out.append((w, (int(wa), int(y1), int(wb), int(y2)), conf))
+            return out
+        total = sum(len(w) for w in words) + (len(words) - 1)
+        slack = 0.6 * h if len(words) > 1 else 0.0
+        cursor = x1
+        for w in words:
+            nxt = cursor + (x2 - x1) * (len(w) + 1) / max(total, 1)
+            out.append((w, (int(max(x1, cursor - slack)), int(y1),
+                            int(max(min(nxt, x2), min(x2, nxt + slack))),
+                            int(y2)), conf))
+            cursor = nxt
+        return out
+
+    def _reread(self, frame, lines):
+        """{line index: (text, conf, spans)} for the lines that have
+        something drawn below their box — usually an underscore the tight
+        crop cut off (issue #29) — read again from a taller crop."""
+        if self._rec is None:
+            return {}
+        H, W = frame.shape[:2]
+        boxes = [(max(0, int(ln[1])), max(0, int(ln[2])),
+                  min(W, int(ln[3])), min(H, int(ln[4]))) for ln in lines]
+        idx, crops = [], []
+        for k, b in enumerate(boxes):
+            if b[2] - b[0] < 6 or b[3] - b[1] < 6:
+                continue
+            yb = self._tall_bottom(frame, b, boxes)
+            if yb is not None:
+                idx.append(k)
+                crops.append(frame[b[1]:yb, b[0]:b[2]].copy())
+        if not crops:
+            return {}
+        out = {}
+        try:
+            kw = {"return_word_box": True} if self._word_boxes else {}
+            for k, res in zip(idx, list(self._rec(crops, **kw))):
+                txt, conf, spans = res["rec_text"], res["rec_score"], None
+                if not isinstance(txt, str):
+                    txt, info = txt
+                    steps, toks, cols = info[0], info[1], info[2]
+                    x0 = boxes[k][0]
+                    cell = (boxes[k][2] - x0) / max(1.0, float(steps))
+                    if [len(t) for t in toks] == [len(c) for c in cols]:
+                        spans = [(ch, x0 + c * cell, x0 + (c + 1) * cell)
+                                 for t, cs in zip(toks, cols)
+                                 for ch, c in zip(t, cs)]
+                out[k] = (txt, float(conf), spans)
+        except Exception as e:
+            self._no_reread(e)
+            return {}
+        return out
 
     def read(self, frame):
-        out = []
-        for txt, x1, y1, x2, y2, conf in self._lines(frame):
-            words = txt.split()
-            if not words:
+        """OcrWords: Paddle's own reading, plus — when any line has ink
+        below its box — one alternative with those lines re-read taller."""
+        lines = [ln for ln in self._lines(frame) if ln[0].strip()]
+        again = self._reread(frame, lines)
+        primary, alt, differs = [], [], False
+        for k, (txt, x1, y1, x2, y2, conf, spans) in enumerate(lines):
+            box = (x1, y1, x2, y2)
+            # _ascii_forms maps 1:1, so token positions stay aligned
+            sp = spans and [(_ascii_forms(t), a, b) for t, a, b in spans]
+            first = self._split_line(_ascii_forms(txt), box, conf, sp)
+            primary.extend(first)
+            t2, c2, s2 = again.get(k, (txt, conf, None))
+            if t2.split() == txt.split() or not t2.strip():
+                alt.extend(first)
                 continue
-            # Paddle returns line-level boxes; split into word boxes by
-            # proportional width so per-word redaction stays tight.
-            total = sum(len(w) for w in words) + (len(words) - 1)
-            cursor = float(x1)
-            for w in words:
-                frac = (len(w) + 1) / max(total, 1)
-                wx2 = cursor + (float(x2) - float(x1)) * frac
-                out.append((w, (int(cursor), int(y1), int(wx2), int(y2)), conf))
-                cursor = wx2
-        return out
+            differs = True
+            s2 = s2 and [(_ascii_forms(t), a, b) for t, a, b in s2]
+            alt.extend(self._split_line(_ascii_forms(t2), box, c2, s2))
+        return OcrWords(primary, [alt] if differs else [])
 
 
 class OcrWords(list):
@@ -1164,7 +1323,7 @@ def detect_phi(words, lines, t, offset, namer, mrn_re, custom_res=(),
             tight = all(
                 abs((p[1][1] + p[1][3]) - (q[1][1] + q[1][3])) / 2
                 < 0.5 * max(1, p[1][3] - p[1][1])
-                and -5 <= q[1][0] - p[1][2]
+                and -(p[1][3] - p[1][1]) <= q[1][0] - p[1][2]
                 < (0.8 if p[0].endswith(("@", ".")) or
                    q[0].startswith(("@", ".")) else 0.25)
                 * max(1, p[1][3] - p[1][1])
@@ -5698,10 +5857,6 @@ class OnnxOcrBackend(OcrBackend):
     # 0.01 is the primary reading; >= 1 keeps only the spaces the model
     # itself chose.
     SPACE_THRESHOLDS = (0.01, 0.1, 1.0)
-    # extra crop below a line, as a fraction of its height: DB boxes hug
-    # the baseline and cut underscores off, which then read as spaces
-    TALL_FRAC = 0.30
-
     def _read_line(self, crop):
         """Recognize one text-line crop (BGR) -> one (text, mean
         confidence, char timesteps, total timesteps) per SPACE_THRESHOLDS
@@ -5729,22 +5884,6 @@ class OnnxOcrBackend(OcrBackend):
             # _ascii_forms is a 1:1 mapping — positions stay aligned
             out.append((_ascii_forms(txt), conf, pos, max(1, len(y))))
         return out
-
-    def _tall_bottom(self, frame, box, boxes):
-        """Bottom edge of a taller crop for this line, or None when nothing
-        is drawn below it. Never reaches into a line underneath."""
-        x1, y1, x2, y2 = box
-        h = y2 - y1
-        yb = min(frame.shape[0], y2 + int(round(self.TALL_FRAC * h)))
-        for bx1, by1, bx2, _by2 in boxes:
-            if by1 > y1 + 0.5 * h and bx1 < x2 and bx2 > x1:
-                yb = min(yb, max(y2, by1))
-        if yb - y2 < 2:
-            return None
-        strip = frame[y2:yb, x1:x2]
-        # an underscore cut in half already shows below the crop edge; flat
-        # background carries no ink and costs no second inference
-        return yb if int(np.ptp(strip, axis=1).max()) >= 16 else None
 
     @staticmethod
     def _split_words(txt, conf, pos, T, box):
