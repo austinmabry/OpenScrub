@@ -177,7 +177,8 @@ Key classes/functions (locate with grep, line numbers drift):
   but NOT in the CLI default list): `bank` = IBAN (mod-97 + ISO country
   gate) / US ABA routing (weight checksum, leading-digit gate, not-SSN
   guard) / SWIFT-BIC (real ISO-3166 country code + a digit required);
-  `crypto` = BTC legacy (FULL Base58Check double-sha256) / bech32 / ETH;
+  `crypto` = BTC legacy (FULL Base58Check double-sha256) / bech32 / ETH /
+  Nano (XNO, Blake2b-40 checksum);
   `passport` = MRZ lines (unspaced uppercase runs with >=4 '<'
   fillers). Word-loop order: card -> bank -> crypto -> passport ->
   apikey (crypto/IBAN strings match the generic apikey pattern, so they

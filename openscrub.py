@@ -314,6 +314,7 @@ RE_SWIFT = re.compile(r"\b[A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?\b")
 RE_BTC = re.compile(r"\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b")
 RE_BECH32 = re.compile(r"\b(?:bc1|tb1)[ac-hj-np-z02-9]{25,60}\b")
 RE_ETH = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
+RE_NANO = re.compile(r"\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b")
 # machine-readable zone lines (passports/ID cards): long unspaced
 # uppercase runs with the telltale "<" fillers
 RE_MRZ = re.compile(r"[A-Z0-9<]{24,}")
@@ -368,6 +369,29 @@ def _btc_ok(s):
     raw = n.to_bytes(25, "big")
     chk = hashlib.sha256(hashlib.sha256(raw[:-4]).digest()).digest()[:4]
     return raw[-4:] == chk
+
+
+_NANO32 = "13456789abcdefghijkmnopqrstuwxyz"
+
+
+def _nano_ok(s):
+    """Nano (XNO) account: nano_/xrb_ + 60 base32 chars holding 4 zero
+    pad bits, the 32-byte public key and a 5-byte checksum, which is the
+    Blake2b-40 digest of the key in reverse byte order."""
+    pre, _, body = s.partition("_")
+    if pre not in ("nano", "xrb") or len(body) != 60:
+        return False
+    n = 0
+    for c in body:
+        i = _NANO32.find(c)
+        if i < 0:
+            return False
+        n = n << 5 | i
+    if n >> 296:
+        return False
+    key = (n >> 40).to_bytes(32, "big")
+    chk = (n & ((1 << 40) - 1)).to_bytes(5, "big")
+    return hashlib.blake2b(key, digest_size=5).digest()[::-1] == chk
 
 
 def _mrz_ok(s):
@@ -990,7 +1014,9 @@ def detect_phi(words, lines, t, offset, namer, mrn_re, custom_res=(),
             add(box, "bank", txt, conf)
         elif RE_ETH.search(txt) or RE_BECH32.search(txt) \
                 or ((m_bt := RE_BTC.search(txt))
-                    and _btc_ok(m_bt.group())):
+                    and _btc_ok(m_bt.group())) \
+                or ((m_nn := RE_NANO.search(txt))
+                    and _nano_ok(m_nn.group())):
             add(box, "crypto", txt, conf)
         elif (m_mz := RE_MRZ.search(txt)) and _mrz_ok(m_mz.group()):
             add(box, "passport", txt, conf)
