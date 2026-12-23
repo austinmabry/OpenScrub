@@ -38,7 +38,7 @@ from dataclasses import dataclass, asdict
 import cv2
 import numpy as np
 
-VERSION = "1.0.99"
+VERSION = "1.0.100"
 
 # ----------------------------------------------------------------------------
 # OCR backends
@@ -215,11 +215,41 @@ class PaddleBackend(OcrBackend):
         return out
 
 
+class OcrWords(list):
+    """One frame's OCR words [(text, box, conf), ...] — a plain list to
+    every consumer — plus `alt`: complete ALTERNATIVE readings of the same
+    frame, for engines whose word breaks are ambiguous (see
+    OnnxOcrBackend.read). Detection runs over every reading and unions the
+    hits, so an alternative can only ever ADD coverage."""
+
+    def __init__(self, words=(), alt=()):
+        super().__init__(words)
+        self.alt = list(alt)
+
+    def mapped(self, fn):
+        """fn applied to every word of every reading."""
+        return OcrWords([fn(w) for w in self],
+                        [[fn(w) for w in a] for a in self.alt])
+
+    def alt_only(self):
+        """Words that appear only in the alternative readings."""
+        seen, out = {(w[0], tuple(w[1])) for w in self}, []
+        for a in self.alt:
+            for w in a:
+                k = (w[0], tuple(w[1]))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(w)
+        return out
+
+
 def read_adaptive(ocr, frame, mode="auto"):
     """OCR the frame (every engine) and normalize look-alike separators —
-    the single point where OCR text enters detection."""
-    return [(normalize_ocr_text(t), b, c)
-            for t, b, c in _read_adaptive_raw(ocr, frame, mode)]
+    the single point where OCR text enters detection. Returns OcrWords."""
+    words = _read_adaptive_raw(ocr, frame, mode)
+    if not isinstance(words, OcrWords):
+        words = OcrWords(words)
+    return words.mapped(lambda w: (normalize_ocr_text(w[0]), w[1], w[2]))
 
 
 def _read_adaptive_raw(ocr, frame, mode="auto"):
@@ -241,8 +271,10 @@ def _read_adaptive_raw(ocr, frame, mode="auto"):
             return words   # already near the cap: upscaling can't help
         big = cv2.resize(frame, None, fx=scale, fy=scale,
                          interpolation=cv2.INTER_CUBIC)
-        w2 = [(t, (b[0] / scale, b[1] / scale, b[2] / scale, b[3] / scale), c)
-              for t, b, c in ocr.read(big)]
+        w2 = ocr.read(big)
+        if not isinstance(w2, OcrWords):
+            w2 = OcrWords(w2)
+        w2 = w2.mapped(lambda w: (w[0], tuple(v / scale for v in w[1]), w[2]))
         if len(w2) > len(words):
             return w2
     return words
@@ -1117,6 +1149,33 @@ def detect_phi(words, lines, t, offset, namer, mrn_re, custom_res=(),
             add((min(b1[0], b2[0]), min(b1[1], b2[1]), max(b1[2], b2[2]), max(b1[3], b2[3])),
                 "phone", joined, min(words[i][2], words[i + 1][2]))
 
+    # split-across-words email: "jane_doe@" "example.com" — some fonts make
+    # the recognizer put a real space next to the "@" or a dot (issue #29).
+    # Only tightly set neighbours join (a word gap is ~0.3 of the line box
+    # height, these splits are far narrower or carry the "@" at the break).
+    for i in range(len(words) - 1):
+        for span in (2, 3):
+            grp = words[i:i + span]
+            if len(grp) < span or any(RE_EMAIL.search(g[0]) for g in grp):
+                break
+            joined = "".join(g[0] for g in grp)
+            if "@" not in joined or not RE_EMAIL.search(joined):
+                continue
+            tight = all(
+                abs((p[1][1] + p[1][3]) - (q[1][1] + q[1][3])) / 2
+                < 0.5 * max(1, p[1][3] - p[1][1])
+                and -5 <= q[1][0] - p[1][2]
+                < (0.8 if p[0].endswith(("@", ".")) or
+                   q[0].startswith(("@", ".")) else 0.25)
+                * max(1, p[1][3] - p[1][1])
+                for p, q in zip(grp, grp[1:]))
+            if tight:
+                bx = [g[1] for g in grp]
+                add((min(b[0] for b in bx), min(b[1] for b in bx),
+                     max(b[2] for b in bx), max(b[3] for b in bx)),
+                    "email", joined, min(g[2] for g in grp))
+                break
+
     # split-across-words date: "Mar" "15," "1978"
     for i in range(len(words) - 2):
         trio = words[i:i + 3]
@@ -1217,6 +1276,30 @@ def keep_selected(found, cats):
                    or RE_APIKEY_GENERIC.search(d.text))):
             out.append(dataclasses.replace(d, category="apikey"))
     return out
+
+
+def add_reading(found, extra, slack=6):
+    """Union the detections of an alternative OCR reading into `found` (in
+    place). The same value seen in both readings stays ONE detection whose
+    box is the union and whose text is the wider read ("jane_doe@…" over
+    "doe@…"); anything else is appended. Never removes or shrinks a box."""
+    def inside(a, b):
+        return (a[0] >= b[0] - slack and a[1] >= b[1] - slack
+                and a[2] <= b[2] + slack and a[3] <= b[3] + slack)
+
+    for d in extra:
+        same = [f for f in found if f.category == d.category
+                and (inside(d.cbox, f.cbox) or inside(f.cbox, d.cbox))]
+        cover = next((f for f in same if inside(d.cbox, f.cbox)), None)
+        f = cover or (same[0] if len(same) == 1 else None)
+        if f is None:
+            found.append(d)
+            continue
+        if cover is None:
+            f.text, f.confidence = d.text, d.confidence
+        f.cbox = (min(f.cbox[0], d.cbox[0]), min(f.cbox[1], d.cbox[1]),
+                  max(f.cbox[2], d.cbox[2]), max(f.cbox[3], d.cbox[3]))
+    return found
 
 
 # ----------------------------------------------------------------------------
@@ -2963,6 +3046,35 @@ def group_persons(dets, video, cb=None):
     return (len(embs), len(clusters))
 
 
+def _scan_words(words):
+    """Every word a scan record holds, alternative readings included."""
+    alt = getattr(words, "alt", None)
+    return list(words) + [w for a in alt for w in a] if alt else words
+
+
+def _region_reads(words, cbox, text, fuzz, min_conf):
+    """How a scan's words relate to a span: (same, other) — whether any
+    word inside cbox still reads like `text`, and the normalized words
+    there that read as something else. partial_ratio catches cursor-
+    occluded or split reads of the SAME string ("errin" ~ "herrin")."""
+    mx1, my1, mx2, my2 = cbox
+    mt = PhiMemory.norm(text)
+    same, other = False, []
+    for txt, (x1, y1, x2, y2), conf in words:
+        cxm, cym = (x1 + x2) / 2, (y1 + y2) / 2
+        if conf < min_conf or not (mx1 - 6 <= cxm <= mx2 + 6
+                                   and my1 - 4 <= cym <= my2 + 4):
+            continue
+        n = PhiMemory.norm(txt)
+        if len(n) < 3:
+            continue
+        if fuzz.ratio(n, mt) >= 70 or fuzz.partial_ratio(n, mt) >= 85:
+            same = True
+        else:
+            other.append(n)
+    return same, other
+
+
 def merge_detections(dets, hold, scans=None, bridge_gap=4.0, fuzz=None,
                      gap_check=None):
     """Chain detections of the same category whose content boxes overlap.
@@ -2990,6 +3102,12 @@ def merge_detections(dets, hold, scans=None, bridge_gap=4.0, fuzz=None,
         seen = {}
         for st, _cum, words in scans:
             if not (t_from + 0.01 < st < t_to - 0.01):
+                continue
+            # an alternative reading that still sees the text outvotes a
+            # garbled primary one: the content is there, keep covering it
+            if fuzz and m.text and any(
+                    _region_reads(a, m.cbox, m.text, fuzz, 0.6)[0]
+                    for a in getattr(words, "alt", ())):
                 continue
             for txt, (x1, y1, x2, y2), conf in words:
                 if conf < 0.6:
@@ -3078,32 +3196,157 @@ def merge_detections(dets, hold, scans=None, bridge_gap=4.0, fuzz=None,
         for m in merged:
             if getattr(m, "dense", False) or not m.text:
                 continue
-            mx1, my1, mx2, my2 = m.cbox
-            mt = PhiMemory.norm(m.text)
             for st, _cum, words in scans:
                 if st <= m.last_seen + 0.01:
                     continue
                 if st - m.last_seen > bridge_gap:
                     break
-                support = False
-                for txt, (x1, y1, x2, y2), conf in words:
-                    if conf < 0.5:
-                        continue
-                    cxm = (x1 + x2) / 2
-                    cym = (y1 + y2) / 2
-                    if not (mx1 - 6 <= cxm <= mx2 + 6
-                            and my1 - 4 <= cym <= my2 + 4):
-                        continue
-                    n = PhiMemory.norm(txt)
-                    if len(n) >= 3 and (fuzz.ratio(n, mt) >= 70
-                                        or fuzz.partial_ratio(n, mt) >= 85):
-                        support = True
-                        break
-                if not support:
+                if not _region_reads(_scan_words(words), m.cbox, m.text,
+                                     fuzz, 0.5)[0]:
                     break
                 m.last_seen = st
                 m.t_end = max(m.t_end, st + hold)
     return merged
+
+
+def _settled_from(ref, windows, after=(), thresh=0.6, half_thresh=0.7):
+    """Index into `windows` (gray crops around a region, consecutive
+    frames, the last one a frame OCR positively read as different content)
+    of the first frame from which the region shows that final content and
+    nothing of `ref` (the region while the old text was on screen) — or
+    None when it never clearly does. Pure, unit-tested.
+
+    Both conditions hold for EVERY frame from there on: it matches the
+    final frame (a fade or slide still in progress does not), and neither
+    the whole old crop nor either half of it is found anywhere in the
+    window (a cursor over the text, a partial repaint, a small shift, a
+    similar value). `after`: the rest of the hold; the old content coming
+    back there (a popup that closed) vetoes the whole thing.
+
+    Thresholds: measured over 5 UI fonts, DIFFERENT text peaks at 0.58 for
+    the whole crop and 0.69 for a half; the same text, or one with a
+    single character changed, scores 0.98+."""
+    h, w = ref.shape[:2]
+    if not windows or w < 12 or h < 4 or float(ref.std()) < 4:
+        return None                      # nothing to compare: keep the hold
+    parts = [(q, th) for q, th in ((ref, thresh),
+                                   (ref[:, :w // 2], half_thresh),
+                                   (ref[:, w // 2:], half_thresh))
+             if float(q.std()) >= 4]
+
+    def shows_old(r):
+        if r.shape[0] < h or r.shape[1] < w:
+            return True                  # cannot tell
+        return float(r.std()) >= 1 and any(
+            float(cv2.matchTemplate(r, q, cv2.TM_CCOEFF_NORMED).max())
+            >= th for q, th in parts)
+
+    if any(shows_old(r) for r in after):
+        return None
+    last = windows[-1]
+    calm = cv2.GaussianBlur(last, (3, 3), 0)
+    first = None
+    for i in range(len(windows) - 1, -1, -1):
+        r = windows[i]
+        if r.shape != last.shape or shows_old(r):
+            break
+        if float(np.percentile(cv2.absdiff(
+                cv2.GaussianBlur(r, (3, 3), 0), calm), 98)) > 24:
+            break
+        first = i
+    return first
+
+
+def trim_held_tails(merged, scans, video, fps, fuzz, cum=None):
+    """End a text span's hold at a CONFIRMED screen change (issue #30).
+
+    Every text span stays covered for `hold` seconds past its last
+    sighting, because OCR misses text that is still there. When the screen
+    switched instead, that hold covers whatever replaced the text. It is
+    cut short only when two independent witnesses agree:
+      - OCR: the next scan falls inside the hold, confidently reads
+        different text in the region, and no reading of it still sees the
+        old text ANYWHERE on screen (it may only have moved);
+      - pixels: the region settled on that new content (_settled_from),
+        both where scroll tracking puts it and where it sat on screen — a
+        hard cut can register as a phantom scroll.
+    Anything less (unreadable, blank, mid-fade, no scan in time) keeps the
+    full hold. Returns (spans trimmed, seconds removed)."""
+    def at(i):
+        return cum[i] if cum and 0 <= i < len(cum) else (0.0, 0.0)
+
+    jobs = {}
+    for m in merged:
+        if (getattr(m, "dense", False) or not m.text
+                or m.category in ("face", "manual")
+                or m.t_end <= m.last_seen + 1.5 / fps):
+            continue
+        nxt = next((s for s in scans if s[0] > m.last_seen + 0.01), None)
+        if nxt is None or nxt[0] > m.t_end:
+            continue
+        st, off, words = nxt
+        i0, i1 = int(round(m.last_seen * fps)), int(round(st * fps))
+        if i1 <= i0:
+            continue
+        everywhere = (-1e9, -1e9, 1e9, 1e9)
+        if _region_reads(_scan_words(words), everywhere, m.text, fuzz,
+                         0.0)[0]:
+            continue
+        o0 = at(i0)
+        dx, dy = o0[0] - off[0], o0[1] - off[1]
+        fixed = (m.cbox[0] + dx, m.cbox[1] + dy,
+                 m.cbox[2] + dx, m.cbox[3] + dy)
+        if not all(_region_reads(words, b, m.text, fuzz, 0.8)[1]
+                   for b in (m.cbox, fixed)):
+            continue
+        jobs.setdefault((i0, i1, int(m.t_end * fps)), []).append(m)
+    if not jobs:
+        return 0, 0.0
+
+    M = 8
+
+    def crop(fr, m, off, pad):
+        H, W = fr.shape[:2]
+        x1, y1 = int(m.cbox[0] + off[0]) - pad, int(m.cbox[1] + off[1]) - pad
+        x2, y2 = int(m.cbox[2] + off[0]) + pad, int(m.cbox[3] + off[1]) + pad
+        c = fr[max(0, y1):min(H, max(0, y2)), max(0, x1):min(W, max(0, x2))]
+        return (cv2.cvtColor(c, cv2.COLOR_BGR2GRAY) if c.size
+                else np.zeros((0, 0), np.uint8))
+
+    n, secs = 0, 0.0
+    cap = cv2.VideoCapture(video)
+    try:
+        for (i0, i1, i2), items in sorted(jobs.items(), key=lambda j: j[0]):
+            if not _seek_cap(cap, i0, fps):
+                continue
+            refs, tracked, fixed = [], [], []
+            for i in range(i0, max(i1, i2) + 1):
+                ok, fr = cap.read()
+                if not ok:
+                    break
+                if i == i0:
+                    refs = [crop(fr, m, at(i0), 0) for m in items]
+                    continue
+                tracked.append([crop(fr, m, at(i), M) for m in items])
+                fixed.append([crop(fr, m, at(i0), M) for m in items])
+            nw = i1 - i0
+            if len(tracked) < nw:
+                continue                 # short read: cannot verify
+            for k, m in enumerate(items):
+                js = [_settled_from(refs[k], [f[k] for f in path[:nw]],
+                                    [f[k] for f in path[nw:]])
+                      for path in (tracked, fixed)]
+                if None in js:
+                    continue
+                # frame i0 + 1 + j is the first to show only new content
+                end = max(m.last_seen, (i0 + max(js)) / fps)
+                if end < m.t_end:
+                    n += 1
+                    secs += m.t_end - end
+                    m.t_end = end
+    finally:
+        cap.release()
+    return n, secs
 
 
 # ----------------------------------------------------------------------------
@@ -5447,15 +5690,28 @@ class OnnxOcrBackend(OcrBackend):
             return []
         return _decode_db(prob, w, h, nw, nh, 0.3, 0.5, pad_frac=0.12)
 
+    # Word-break thresholds for _ctc_greedy_decode, one reading each. No
+    # single value works: measured across fonts, the space probability
+    # INSIDE a word reaches 0.05-0.1 while real gaps go down to 0.013, so
+    # 0.01 shreds "jane_doe@example.com" into "jane doe@example .com" (an
+    # email went out UNBLURRED, issue #29) and 0.5 welds "SSN 123-45-6789".
+    # 0.01 is the primary reading; >= 1 keeps only the spaces the model
+    # itself chose.
+    SPACE_THRESHOLDS = (0.01, 0.1, 1.0)
+    # extra crop below a line, as a fraction of its height: DB boxes hug
+    # the baseline and cut underscores off, which then read as spaces
+    TALL_FRAC = 0.30
+
     def _read_line(self, crop):
-        """Recognize one text-line crop (BGR) -> (text, mean confidence,
-        char timesteps, total timesteps). PP-OCR rec: resize to H=48
+        """Recognize one text-line crop (BGR) -> one (text, mean
+        confidence, char timesteps, total timesteps) per SPACE_THRESHOLDS
+        entry, all from a single inference. PP-OCR rec: resize to H=48
         keeping aspect, normalize BGR to [-1,1], greedy CTC decode
         (collapse repeats, drop blank). The timesteps map linearly onto
         the crop width, so callers can place each WORD exactly."""
         h, w = crop.shape[:2]
         if h < 2 or w < 2:
-            return "", 0.0, [], 1
+            return []
         rw = max(16, min(2000, int(round(48.0 * w / h))))
         img = cv2.resize(crop, (rw, 48)).astype(np.float32)
         img = img.transpose(2, 0, 1) / 255.0
@@ -5464,45 +5720,93 @@ class OnnxOcrBackend(OcrBackend):
             y = self.rec.run(None, {self._rin:
                                     img[None].astype(np.float32)})[0][0]
         except Exception:
-            return "", 0.0, [], 1
-        txt, conf, pos = _ctc_greedy_decode(y, self.charmap, with_pos=True)
-        return txt, conf, pos, max(1, len(y))
+            return []
+        out = []
+        for th in self.SPACE_THRESHOLDS:
+            txt, conf, pos = _ctc_greedy_decode(y, self.charmap,
+                                                space_thresh=th,
+                                                with_pos=True)
+            # _ascii_forms is a 1:1 mapping — positions stay aligned
+            out.append((_ascii_forms(txt), conf, pos, max(1, len(y))))
+        return out
+
+    def _tall_bottom(self, frame, box, boxes):
+        """Bottom edge of a taller crop for this line, or None when nothing
+        is drawn below it. Never reaches into a line underneath."""
+        x1, y1, x2, y2 = box
+        h = y2 - y1
+        yb = min(frame.shape[0], y2 + int(round(self.TALL_FRAC * h)))
+        for bx1, by1, bx2, _by2 in boxes:
+            if by1 > y1 + 0.5 * h and bx1 < x2 and bx2 > x1:
+                yb = min(yb, max(y2, by1))
+        if yb - y2 < 2:
+            return None
+        strip = frame[y2:yb, x1:x2]
+        # an underscore cut in half already shows below the crop edge; flat
+        # background carries no ink and costs no second inference
+        return yb if int(np.ptp(strip, axis=1).max()) >= 16 else None
+
+    @staticmethod
+    def _split_words(txt, conf, pos, T, box):
+        """line box -> per-word boxes from the CTC TIMESTEPS: the
+        recognizer says exactly where each character sits across the crop,
+        so each word gets its true x-range (the old proportional
+        character-count split drifted off the real positions and blur
+        landed beside the text). Half a timestep cell of margin on each
+        side covers glyph edges."""
+        x1, y1, x2, y2 = box
+        cell = (float(x2) - float(x1)) / T
+        out, i = [], 0
+        while i < len(txt):
+            if txt[i] == " ":
+                i += 1
+                continue
+            j = i
+            while j < len(txt) and txt[j] != " ":
+                j += 1
+            wx1 = x1 + pos[i] * cell - 0.8 * cell
+            wx2 = x1 + (pos[j - 1] + 1) * cell + 0.8 * cell
+            out.append((txt[i:j], (int(max(x1, wx1)), int(y1),
+                                   int(min(x2, wx2)), int(y2)), conf))
+            i = j
+        return out
 
     def read(self, frame):
-        out = []
+        """OcrWords: the primary reading (tight crop, most eager word
+        breaks), plus alternatives with fewer breaks — from a taller crop
+        when something is drawn below the line. Word boxes always use the
+        tight line box, so the readings line up."""
         H, W = frame.shape[:2]
+        boxes = []
         for x1, y1, x2, y2, _ in self._detect(frame):
-            x1 = max(0, int(x1)); y1 = max(0, int(y1))
-            x2 = min(W, int(x2)); y2 = min(H, int(y2))
-            if x2 - x1 < 6 or y2 - y1 < 6:
+            b = (max(0, int(x1)), max(0, int(y1)),
+                 min(W, int(x2)), min(H, int(y2)))
+            if b[2] - b[0] >= 6 and b[3] - b[1] >= 6:
+                boxes.append(b)
+        n_alt = len(self.SPACE_THRESHOLDS)
+        primary, alts = [], [[] for _ in range(n_alt)]
+        for b in boxes:
+            x1, y1, x2, y2 = b
+            tight = self._read_line(frame[y1:y2, x1:x2])
+            if not tight:
                 continue
-            txt, conf, pos, T = self._read_line(frame[y1:y2, x1:x2])
-            txt = _ascii_forms(txt)      # 1:1 mapping — positions stay aligned
-            if not txt.strip():
-                continue
-            # line box -> per-word boxes from the CTC TIMESTEPS: the
-            # recognizer says exactly where each character sits across
-            # the crop, so each word gets its true x-range (the old
-            # proportional character-count split drifted off the real
-            # positions and blur landed beside the text). Half a
-            # timestep cell of margin on each side covers glyph edges.
-            span = float(x2) - float(x1)
-            cell = span / T
-            i = 0
-            while i < len(txt):
-                if txt[i] == " ":
-                    i += 1
-                    continue
-                j = i
-                while j < len(txt) and txt[j] != " ":
-                    j += 1
-                w = txt[i:j]
-                wx1 = x1 + pos[i] * cell - 0.8 * cell
-                wx2 = x1 + (pos[j - 1] + 1) * cell + 0.8 * cell
-                out.append((w, (int(max(x1, wx1)), int(y1),
-                                int(min(x2, wx2)), int(y2)), conf))
-                i = j
-        return out
+            others = tight[1:]
+            yb = self._tall_bottom(frame, b, boxes)
+            if yb is not None:
+                others = self._read_line(frame[y1:yb, x1:x2]) or others
+            first = self._split_words(*tight[0], b)
+            primary.extend(first)
+            for k in range(n_alt):
+                alts[k].extend(self._split_words(*others[k], b)
+                               if k < len(others) else first)
+        # identical readings (most frames of plain text) cost nothing more
+        keep, seen = [], [[w[0] for w in primary]]
+        for a in alts:
+            texts = [w[0] for w in a]
+            if texts not in seen:
+                seen.append(texts)
+                keep.append(a)
+        return OcrWords(primary, keep)
 
 
 # COCO display classes whose CONTENT leaks (a filmed monitor or phone
@@ -7161,7 +7465,7 @@ def reverse_pass(scans, memory, cats, namer, lenient=76):
     from rapidfuzz import fuzz
     extra = []
     for t, cum, words in scans:
-        for w, cbox, conf in words:
+        for w, cbox, conf in _scan_words(words):
             n = PhiMemory.norm(w)
             if len(n) < 4 or n in STOPWORDS:
                 continue
@@ -7926,8 +8230,14 @@ def run_scan(args, cb=None):
                 found = detect_phi(words, lines, t, (cx, cy), namer, mrn_re,
                                    custom_res, phrases)
                 found = keep_selected(found, cats)
+                # alternative readings of the same frame (ambiguous word
+                # breaks, clipped underscores): union only, issue #29
+                for alt in words.alt:
+                    add_reading(found, keep_selected(
+                        detect_phi(alt, group_lines(alt), t, (cx, cy), namer,
+                                   mrn_re, custom_res, phrases), cats))
             else:
-                words, found = [], []   # detector-only scan: no text pass
+                words, found = OcrWords(), []   # detector-only scan
 
             # in dense mode the frame loop already detects faces on EVERY
             # frame — adding scan-time copies only feeds merge_detections
@@ -7946,7 +8256,7 @@ def run_scan(args, cb=None):
                            ((d.text, (d.cbox[0] + cx, d.cbox[1] + cy,
                                       d.cbox[2] + cx, d.cbox[3] + cy), 0)
                             for d in found)}
-                for w, box, conf in words:
+                for w, box, conf in words + words.alt_only():
                     if tuple(box) in flagged:
                         continue
                     cat = memory.recall(w)
@@ -8082,10 +8392,11 @@ def run_scan(args, cb=None):
                                 "conf": d.confidence})
             raw.extend(found)
             if ocr is not None:
-                scans.append((t, (cx, cy),
-                              [(w, (b[0] - cx, b[1] - cy,
-                                    b[2] - cx, b[3] - cy), c)
-                               for w, b, c in words]))
+                scans.append((t, (cx, cy), OcrWords(words, [
+                    words.alt_only()]).mapped(
+                        lambda w: (w[0], (w[1][0] - cx, w[1][1] - cy,
+                                          w[1][2] - cx, w[1][3] - cy),
+                                   w[2]))))
             if ocr is not None and n_scans == 0 and len(words) < 3:
                 # First-scan sanity: a text-dense frame that OCR read nothing
                 # from means a broken OCR setup — say so in minute one, not
@@ -8345,6 +8656,12 @@ def run_scan(args, cb=None):
                                 gap_check=_gap_check) if zdrop_raw else []
     if _gap_cap["cap"] is not None:
         _gap_cap["cap"].release()
+    n_trim, trim_s = trim_held_tails(detections, scans, args.video, fps,
+                                     _fuzz, cum if track_on else None)
+    if n_trim:
+        cb.log(f"      screen changes: {n_trim} text region(s) ended where "
+               f"new content was confirmed, {trim_s:.2f}s of leftover "
+               "cover removed")
     n_tracks = assign_dense_tracks(detections)
     if n_tracks:
         cb.log(f"      dense tracking: {sum(1 for d in detections if d.dense)}"

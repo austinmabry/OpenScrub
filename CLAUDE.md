@@ -27,7 +27,7 @@ target is Windows 10 + NVIDIA RTX 3060.
 | `openscrub_update.py` | `openscrub-update` command + web self-update backend: PyPI version check, sha256-verified sdist download, data-preserving folder update (PRESERVE set), TOFU pin carry-forward. Ships in the wheel. |
 | `openscrub_vault.py` | At-rest encryption for the job store: scrypt keystore, chunked AES-256-GCM files (`.osvault`), lock/unlock tree walkers. NO password reset by design. Ships in the wheel. Lock-on-shutdown lives in openscrub_web: a SIGTERM handler (docker stop; locks then os._exit — sys.exit is swallowed by cheroot) + an atexit hook (Ctrl+C; uses the import-time `_HERE` constant because `__file__` is gone during interpreter teardown — both failure modes were real and verified). Encryption must finish inside the container stop grace period (`docker stop -t 120`). |
 | `test_openscrub.py` | Main pytest suite (136 tests). Must stay green. |
-| `tests/` | Focused pytest files, mostly contributed by Tuomas Aho: `test_hdr_decoder_cleanup.py` (3 — real FFmpeg on a synthetic 64x64 10-bit PQ clip, skips without ffmpeg/libx265), `test_scan_options.py` (40 — /api/jobs intake), `test_nano_crypto.py` (3 — PR #28 by dhyabi2: Nano checksum, synthetic addresses from an independent spec encoder cross-checked against the network's burn account), `test_export_save_as.py` (26 — runs the REAL embedded Save As JS under Node.js 18+, sliced out of APP_JS by marker strings: `function shellHtml(j)`/`async function refresh()`/`let EXPORT_NAMES`/`function exportDownloadStarted` — renaming those breaks the tests; Node must be on PATH). Run the WHOLE suite with `python -m pytest -q` (208 tests) — `pytest test_openscrub.py` alone skips this folder. Shipped in the sdist only, never the wheel. |
+| `tests/` | Focused pytest files, mostly contributed by Tuomas Aho: `test_hdr_decoder_cleanup.py` (3 — real FFmpeg on a synthetic 64x64 10-bit PQ clip, skips without ffmpeg/libx265), `test_scan_options.py` (40 — /api/jobs intake), `test_nano_crypto.py` (3 — PR #28 by dhyabi2: Nano checksum, synthetic addresses from an independent spec encoder cross-checked against the network's burn account), `test_ocr_readings_and_holds.py` (11 — issues #29/#30), `test_export_save_as.py` (26 — runs the REAL embedded Save As JS under Node.js 18+, sliced out of APP_JS by marker strings: `function shellHtml(j)`/`async function refresh()`/`let EXPORT_NAMES`/`function exportDownloadStarted` — renaming those breaks the tests; Node must be on PATH). Run the WHOLE suite with `python -m pytest -q` (219 tests) — `pytest test_openscrub.py` alone skips this folder. Shipped in the sdist only, never the wheel. |
 | `deploy/` | App-store submission kit: winget/CasaOS/Runtipi/TrueNAS/Umbrel/Portainer/CapRover/Coolify manifests + a novice-friendly submission guide (deploy/README.md). Platforms with their own reverse proxy get `--http` in the command; direct-port platforms keep default TLS. Bump pinned versions at submission time. |
 | `tools/make_icons.py` | Regenerates every icon/logo asset from `assets/badge_master.png`. |
 | `tools/make_wordmark.py` | Regenerates the typeset Poppins wordmarks (navy + white). |
@@ -233,6 +233,38 @@ Key classes/functions (locate with grep, line numbers drift):
   text reach detect_phi without going through read_adaptive. Note the
   fork's first attempt (d6e9efc5) double-escaped the class in a raw
   string and rewrote every digit/capital to "-".
+- MULTIPLE OCR READINGS (v1.0.100, issue #29 — found by yuancheng-ux):
+  `OnnxOcrBackend.read` returns `OcrWords`, a list (the primary reading,
+  identical to v1.0.99) plus `.alt`, full-frame alternative readings.
+  Two real defects behind it: (1) CTC space recovery at 0.01 also fires
+  INSIDE words ("jane doe@example .com" — an email went out UNBLURRED);
+  no single threshold separates the two (within-word up to ~0.1, real
+  gaps down to 0.013), so one inference is decoded at SPACE_THRESHOLDS
+  (0.01 / 0.1 / argmax only); (2) DB line boxes cut underscores off, so
+  `_tall_bottom` re-reads a 30% taller crop, only when ink is drawn below
+  the line and never into the next line (the taller crop ALONE lost phone
+  numbers — it may only add). run_scan runs detect_phi on every reading
+  and unions with `add_reading`; memory recall, reverse_pass, tail
+  extension and `contradicted` see the alternatives too. NEVER replace
+  the primary reading with an alternative or pick a "best" one: the union
+  is what makes it lossless. A new consumer of scan words must use
+  `_scan_words()`. detect_phi also rejoins an email split at "@" or a dot.
+  Synthetic A/B (5 fonts, 2 sizes, light/dark): email 6->37/40, API key
+  0->17/20, date 27->39/40, address 6->13/20, IP 14->20/20, no category
+  lower, 0 false positives on 200 benign lines, OCR+matching time +18%.
+  Paddle (CUDA image) has no shredding but can still drop underscores —
+  not changed. Tesseract unaffected.
+- HELD TAILS (v1.0.100, issue #30 — yuancheng-ux): `trim_held_tails` runs
+  right after merge_detections and ends a text span's `hold` at a
+  CONFIRMED screen change, so the mask doesn't sit on new content. Needs
+  BOTH witnesses: the next scan is inside the hold, reads different text
+  there at >= 0.8 and no reading sees the old text anywhere on screen;
+  AND the pixels settled on the new content (`_settled_from`) at the
+  scroll-tracked AND the screen-fixed position (a hard cut registers as a
+  phantom scroll — a "no scrolling" gate blocked the very case reported).
+  Old content returning inside the hold vetoes. Any doubt keeps the full
+  hold; it never touches dense tracks. Stress-tested on cut/fade/slide/
+  scroll/cursor/popup/typing/flashback clips: 0 exposed frames.
 - OCR CADENCE: `text_scan_stride` (v1.0.94, issue #22) — static frames
   still stretch the interval 2x, UNLESS >= 2 half-res 16px cells changed
   by >= 12 levels (small new text moves the whole-frame mean < 1 level);
@@ -1077,7 +1109,7 @@ python -c "import ast; ast.parse(open('openscrub.py').read())"   # each edited .
 #   PAGE now holds TWO <script> blocks (editor + app) sharing one global
 #   scope — join them so duplicate top-level declarations are caught too:
 #   python -c "import openscrub_web as w, re; open('/tmp/p.js','w').write('\n'.join(re.findall(r'<script>(.*?)</script>', w.PAGE, re.S)))" && node --check /tmp/p.js
-python -m pytest -q          # 208 tests (test_openscrub.py + tests/), all green
+python -m pytest -q          # 219 tests (test_openscrub.py + tests/), all green
 python -m build          # FULL build (sdist->wheel), NEVER just `-w`:
                          # the wheel is built FROM the sdist in CI, so any
                          # file the wheel force-includes must be in the
