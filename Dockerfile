@@ -50,11 +50,11 @@ RUN pip install --no-cache-dir -r requirements.txt \
 # offline. In its OWN cached layer ABOVE the app code (standalone script,
 # no openscrub import — retries the flaky LFS media host and verifies
 # every pinned sha256): a release that only changes code no longer
-# re-downloads ~60MB of unchanged models. Rebuilds only when
+# re-downloads ~215MB of unchanged models. Rebuilds only when
 # docker/prefetch_models.py itself changes; a sync test pins its table
 # to the engine's constants.
 COPY docker/prefetch_models.py ./
-RUN python prefetch_models.py yunet sface vittrack ppdet pprec pprec_yml plate_t640
+RUN python prefetch_models.py yunet sface vittrack ppdet pprec pprec_yml plate_t640 person_rfdetr
 
 # ---- app layers: tiny, change every release
 COPY pyproject.toml README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md plate_models.json face_models.json person_models.json ./

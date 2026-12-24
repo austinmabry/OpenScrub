@@ -5,7 +5,7 @@ into the image so first run works offline.
 Standalone ON PURPOSE — stdlib only, no openscrub import. The whole point
 of this script is Docker layer caching: it is COPY'd and RUN in its own
 layer BEFORE the app code is copied, so a release that only changes code
-does not invalidate the ~60MB model layer (previously the prefetch lived
+does not invalidate the ~215MB model layer (previously the prefetch lived
 inside the app layer and every release re-downloaded every model). The
 layer re-builds only when THIS FILE changes — i.e. when a model URL/hash
 actually changes.
@@ -69,6 +69,13 @@ MODELS = {
         "assets/yolo-v9-t-640-license-plates-end2end.onnx",
         "c3c1026ca7d0585dd88084d68182dd897113712fa734ae1557ca70174440c076",
         "oim-yolov9-t-640.onnx"),
+    # the RECOMMENDED person model (Apache-2.0, pinned to person_models.json
+    # by the same sync test), so person/screen work out of the box too
+    "person_rfdetr": (
+        "https://huggingface.co/Younicorn/rf-detr-seg-nano-ONNX/resolve/"
+        "ca884e906b9efdcad02547547202cdad3dd50af7/onnx/model.onnx",
+        "c97d7fa779f7d3d94b16cf693904e46db0ff826350d50c65f067d0d3fbad99a8",
+        "rf-detr-seg-nano.onnx"),
 }
 
 

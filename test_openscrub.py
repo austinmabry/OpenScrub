@@ -2758,6 +2758,11 @@ def test_docker_prefetch_matches_engine_pins():
         ("mit", "apache", "bsd"))
     expect["plate_t640"] = (rec["download_url"], rec["sha256"],
                             "%s.onnx" % rec["id"])
+    # same rule for the baked person model (v1.0.102)
+    rec = openscrub.autofetchable_model("person")
+    assert rec, "recommended person model must be permissive and pinned"
+    expect["person_rfdetr"] = (rec["download_url"], rec["sha256"],
+                               "%s.onnx" % rec["id"])
     assert pf.MODELS == expect
 
 
@@ -3603,17 +3608,23 @@ def test_scan_refuses_when_every_selected_category_is_inert(monkeypatch,
         run(v, "--categories", "plate")
 
 
-def test_model_status_endpoint():
+def test_model_status_endpoint(monkeypatch):
     """The editor's 'will detect nothing' warnings ask the server which
     detectors would find a model — same resolution ladder as the engine —
     and whether a missing plate model self-heals."""
     import openscrub_web as w
+    monkeypatch.delenv("OPENSCRUB_NO_AUTOFETCH", raising=False)
     d = w.app.test_client().get("/api/model_status").get_json()
-    assert set(d) >= {"plate", "person", "plate_autofetch"}
+    assert set(d) >= {"plate", "person", "plate_autofetch",
+                      "person_autofetch"}
     assert all(isinstance(v, bool) for v in d.values())
     # the shipped registry's recommended plate entry is MIT + pinned, so
     # autofetch must be reported available
-    assert d["plate_autofetch"] is True
+    assert d["plate_autofetch"] is True and d["person_autofetch"] is True
+    # and must not be promised where it is switched off
+    monkeypatch.setenv("OPENSCRUB_NO_AUTOFETCH", "1")
+    d = w.app.test_client().get("/api/model_status").get_json()
+    assert d["plate_autofetch"] is False and d["person_autofetch"] is False
 
 
 def test_editor_warns_when_models_missing():

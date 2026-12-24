@@ -19,7 +19,7 @@ it does not relicense them, and they do not change OpenScrub's license.
   upstream source URL listed below and verifies its SHA-256 before use.
 
 Licenses and copyright lines were taken from the upstream license files
-and model pages, checked on 2026-11-05 (PP-OCRv6: 2026-12-24).
+and model pages, checked on 2026-11-05 (PP-OCRv6 and RF-DETR: 2026-12-24).
 
 ## Summary
 
@@ -32,6 +32,7 @@ and model pages, checked on 2026-11-05 (PP-OCRv6: 2026-12-24).
 | `text_recognition_ppocrv6_small.onnx` | PP-OCRv6 small text recognition | Apache-2.0 | PaddlePaddle Authors |
 | `text_recognition_ppocrv6_small.yml` | PP-OCRv6 recognition config + character dictionary | Apache-2.0 | PaddlePaddle Authors |
 | `oim-yolov9-t-640.onnx` | YOLOv9-T 640 license-plate detector | MIT | Copyright (c) 2024 ankandrew |
+| `rf-detr-seg-nano.onnx` | RF-DETR Seg Nano person/object segmentation | Apache-2.0 | Copyright 2025 Roboflow, Inc. |
 
 ## Details
 
@@ -114,6 +115,20 @@ and model pages, checked on 2026-11-05 (PP-OCRv6: 2026-12-24).
   dataset or that dataset's license (its README, documentation site, and
   model release notes were checked).
 
+### RF-DETR Seg Nano person/object segmentation
+
+- **File:** `rf-detr-seg-nano.onnx`
+  (SHA-256 `c97d7fa779f7d3d94b16cf693904e46db0ff826350d50c65f067d0d3fbad99a8`)
+- **Source:** <https://huggingface.co/Younicorn/rf-detr-seg-nano-ONNX/resolve/ca884e906b9efdcad02547547202cdad3dd50af7/onnx/model.onnx>
+- **License:** Apache-2.0 — full text below. Stated on the model pages
+  <https://huggingface.co/Roboflow/rf-detr-seg-nano> and
+  <https://huggingface.co/Younicorn/rf-detr-seg-nano-ONNX>.
+- **Copyright:** Copyright 2025 Roboflow, Inc. (from the license file of
+  the `rfdetr` package). The upstream package ships no NOTICE file.
+- **Changes:** converted to ONNX by Younicorn. Its outputs were compared
+  with Roboflow's original weights and matched.
+- **Credit:** RF-DETR, <https://github.com/roboflow/rf-detr>.
+
 ## Models downloaded only on request (not redistributed)
 
 These are never bundled in any OpenScrub package or image. They are
@@ -126,7 +141,7 @@ license is shown beside it in the Detection models panel.
   MIT, Copyright (c) 2024 ankandrew.
 - **Optional face models** (`face_models.json`): CenterFace (MIT) and
   SCRFD (non-commercial license — never selected automatically).
-- **Person / silhouette models** (`person_models.json`): YOLO11 and
+- **Other person / silhouette models** (`person_models.json`): YOLO11 and
   YOLOv8 segmentation models, AGPL-3.0 — download only, never bundled and
   never downloaded automatically.
 - **Speech-recognition models** for the spoken-PII feature, fetched by

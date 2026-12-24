@@ -453,6 +453,8 @@ def build_args(job, for_render=False):
             "--face-expand", str(o.get("face_expand", 0.15)),
             "--face-threshold", str(o.get("face_threshold", 0.6)),
             "--plate-threshold", _plate_threshold(o.get("plate_threshold")),
+            "--person-threshold",
+            _person_threshold(o.get("person_threshold")),
             "--detect-scale", str(o.get("detect_scale", 1.0)),
             "--skip-start", str(o.get("skip_start", 0)),
             "--skip-end", str(o.get("skip_end", 0)),
@@ -575,17 +577,25 @@ def build_args(job, for_render=False):
     return openscrub._prep_args(parser.parse_args(argv), parser)
 
 
-def _plate_threshold(v):
-    """Editor's plate confidence cutoff, clamped to 0.05-0.95: above that
-    the detector finds (almost) nothing — a silent fail-OPEN — and below
-    it everything is a plate. Unset/garbage -> the engine default."""
+def _threshold(v, default):
+    """An editor confidence cutoff, clamped to 0.05-0.95: above that the
+    detector finds (almost) nothing — a silent fail-OPEN — and below it
+    everything matches. Unset/garbage -> the engine default."""
     try:
         f = float(v)
     except (TypeError, ValueError):
-        return "0.35"
+        return str(default)
     if not math.isfinite(f):
-        return "0.35"
+        return str(default)
     return str(min(0.95, max(0.05, f)))
+
+
+def _plate_threshold(v):
+    return _threshold(v, 0.35)
+
+
+def _person_threshold(v):
+    return _threshold(v, openscrub.PERSON_THRESH)
 
 
 def _sanitize_argv(parser, argv, job=None):
@@ -1531,8 +1541,8 @@ def model_status():
     (the same resolution ladder the engine runs — selected file first,
     then conventional/registry/cache locations). Powers the editor's
     'this category will detect nothing' warnings (issue #18). screen
-    rides the person model. plate_autofetch says whether a missing plate
-    model would self-heal at scan start (recommended registry entry is
+    rides the person model. <kind>_autofetch says whether a missing model
+    would self-heal at scan start (recommended registry entry is
     permissively licensed and hash-pinned)."""
     sel = load_model_select()
     out = {}
@@ -1546,15 +1556,13 @@ def model_status():
             out[kind] = bool(cls.resolve_model(mp)[0])
         except Exception:
             out[kind] = True        # can't tell -> don't cry wolf
-    try:
-        rec = next((m for m in openscrub.load_model_registry("plate")
-                    if m.get("recommended")), None)
-        out["plate_autofetch"] = bool(
-            rec and (rec.get("sha256") or "").strip()
-            and str(rec.get("license", "")).lower().startswith(
-                ("mit", "apache", "bsd")))
-    except Exception:
-        out["plate_autofetch"] = False
+    for kind in ("plate", "person"):
+        try:
+            out[kind + "_autofetch"] = (
+                not os.environ.get("OPENSCRUB_NO_AUTOFETCH")
+                and openscrub.autofetchable_model(kind) is not None)
+        except Exception:
+            out[kind + "_autofetch"] = False
     return jsonify(out)
 
 
@@ -1599,9 +1607,9 @@ QUALITY_TIERS = {
     "fast": {"face": "", "plate": "oim-yolov9-t-640",
              "person": "yolo11n-seg-person"},
     "balanced": {"face": "centerface", "plate": "oim-yolov9-t-640",
-                 "person": "yolo11s-seg-person"},
+                 "person": "rf-detr-seg-nano"},
     "accurate": {"face": "centerface", "plate": "oim-yolov9-s-608",
-                 "person": "yolo11m-seg-person"},
+                 "person": "rf-detr-seg-nano"},
 }
 
 _tier_apply = {"state": "idle", "tier": "", "step": "", "error": ""}
@@ -2052,9 +2060,9 @@ const QTIERS=[
  {id:"fast",name:"Fast",mult:"~1× scan time (baseline)",stage:"Good",
   desc:"Built-in YuNet face + nano person model. Lightest and quickest; can miss small, distant or partly hidden subjects."},
  {id:"balanced",name:"Balanced",mult:"~1.5–2× scan time",stage:"Better",
-  desc:"CenterFace face + small person model — catches most small or partly hidden subjects the Fast tier misses."},
- {id:"accurate",name:"Accurate",mult:"~2.5–4× scan time",stage:"Best",
-  desc:"CenterFace face + medium person model + the most-accurate plate model. Highest recall on crowds, occlusion and distant subjects; best experienced on a GPU."}];
+  desc:"CenterFace face + RF-DETR person model — catches most small, distant or partly hidden people the Fast tier misses."},
+ {id:"accurate",name:"Accurate",mult:"~2–2.5× scan time",stage:"Best",
+  desc:"Same face and person models as Balanced, plus the most accurate license-plate model. Best experienced on a GPU."}];
 let QAPPLY=0;
 async function renderTiers(){
  const el=document.getElementById("qtiers"); if(!el)return;
@@ -2079,7 +2087,7 @@ async function renderTiers(){
   }
   if(!d.tier&&ap.state!=="applying")h+=`<div style="font-size:11px;color:#fbbf24;padding-top:5px">Current selection: Custom (models picked individually below)</div>`;
   if(ap.state==="error")h+=`<div style="font-size:11px;color:#f87171;padding-top:5px">${ap.error}</div>`;
-  h+=`<div style="font-size:11px;color:#64748b;padding-top:6px">Higher tiers download larger models on demand (person/plate models are AGPL/MIT licensed — shown per model below). For the strongest face detection, SCRFD (non-commercial license) can be selected manually in Detection models.</div>`;
+  h+=`<div style="font-size:11px;color:#64748b;padding-top:6px">Higher tiers download larger models on demand (each model's license is shown below). For the strongest face detection, SCRFD (non-commercial license) can be selected manually in Detection models.</div>`;
   el.innerHTML=h;
   if(ap.state==="applying"){QAPPLY=1;setTimeout(renderTiers,900);}
   else if(QAPPLY){QAPPLY=0;refreshModelPanel();}

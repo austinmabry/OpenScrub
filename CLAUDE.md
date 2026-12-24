@@ -21,13 +21,13 @@ target is Windows 10 + NVIDIA RTX 3060.
 | `Dockerfile.intel` | `:intel` image (amd64): Debian non-free iHD media driver + libmfx/libvpl for QSV encode, `onnxruntime-openvino` replacing stock onnxruntime (build asserts the provider registered). Needs `--device /dev/dri`; everything falls back loudly to CPU without it. |
 | `plate_models.json` | Curated license-plate model registry (see PLATES.md). |
 | `face_models.json` | Curated optional face-model registry (CenterFace/SCRFD); built-in YuNet needs no file. Ships everywhere plate_models.json does (wheel, sdist, Dockerfiles, PyInstaller spec, updater pin-carry). |
-| `person_models.json` | Curated person-model registry (YOLOv10 ONNX from onnx-community on HF, AGPL — download-only, never bundled; hashes PRE-pinned, validated at authoring). Ships everywhere plate_models.json does. |
+| `person_models.json` | Curated person-model registry: RF-DETR Seg Nano (Apache-2.0, recommended, baked into the Docker images and auto-fetched elsewhere) + YOLO-seg models (AGPL — download-only, never bundled). Hashes PRE-pinned, validated at authoring. Ships everywhere plate_models.json does. |
 | `fetch_plate_models.py` | Alt path to fetch plate models via the open-image-models pip package. |
 | `THIRD_PARTY_NOTICES.md` | License + copyright notice + full license text for every third-party MODEL FILE OpenScrub uses — required because the Docker images REDISTRIBUTE the prefetched models (MIT/Apache-2.0 both require shipping the notice). Copyright lines are VERIFIED from upstream license files (2026-11-05); where an upstream names no holder (SFace, VitTrack) it says so instead of inventing one, and the plate model's training data is stated as unpublished (an earlier, untraceable "Roboflow CC BY 4.0" registry claim was removed). Ships in all three images (/src), the sdist, the wheel (as `openscrub_THIRD_PARTY_NOTICES.md`) and the Windows spec. test_third_party_notices_cover_every_baked_model ties each prefetch entry to a notice by filename + sha256 — adding a model to docker/prefetch_models.py REQUIRES a notice. Per-user registry copies refresh descriptive fields (`_REGISTRY_DOC_FIELDS`) from the shipped registry, never pins/URLs/recommended. |
 | `openscrub_update.py` | `openscrub-update` command + web self-update backend: PyPI version check, sha256-verified sdist download, data-preserving folder update (PRESERVE set), TOFU pin carry-forward. Ships in the wheel. |
 | `openscrub_vault.py` | At-rest encryption for the job store: scrypt keystore, chunked AES-256-GCM files (`.osvault`), lock/unlock tree walkers. NO password reset by design. Ships in the wheel. Lock-on-shutdown lives in openscrub_web: a SIGTERM handler (docker stop; locks then os._exit — sys.exit is swallowed by cheroot) + an atexit hook (Ctrl+C; uses the import-time `_HERE` constant because `__file__` is gone during interpreter teardown — both failure modes were real and verified). Encryption must finish inside the container stop grace period (`docker stop -t 120`). |
 | `test_openscrub.py` | Main pytest suite (136 tests). Must stay green. |
-| `tests/` | Focused pytest files, mostly contributed by Tuomas Aho: `test_hdr_decoder_cleanup.py` (3 — real FFmpeg on a synthetic 64x64 10-bit PQ clip, skips without ffmpeg/libx265), `test_scan_options.py` (40 — /api/jobs intake), `test_nano_crypto.py` (3 — PR #28 by dhyabi2: Nano checksum, synthetic addresses from an independent spec encoder cross-checked against the network's burn account), `test_ocr_readings_and_holds.py` (14 — issues #29/#30), `test_ocr_high_resolution.py` (7 — 4K text, long lines, all-text tiling), `test_export_save_as.py` (26 — runs the REAL embedded Save As JS under Node.js 18+, sliced out of APP_JS by marker strings: `function shellHtml(j)`/`async function refresh()`/`let EXPORT_NAMES`/`function exportDownloadStarted` — renaming those breaks the tests; Node must be on PATH). Run the WHOLE suite with `python -m pytest -q` (229 tests) — `pytest test_openscrub.py` alone skips this folder. Shipped in the sdist only, never the wheel. |
+| `tests/` | Focused pytest files, mostly contributed by Tuomas Aho: `test_hdr_decoder_cleanup.py` (3 — real FFmpeg on a synthetic 64x64 10-bit PQ clip, skips without ffmpeg/libx265), `test_scan_options.py` (40 — /api/jobs intake), `test_nano_crypto.py` (3 — PR #28 by dhyabi2: Nano checksum, synthetic addresses from an independent spec encoder cross-checked against the network's burn account), `test_ocr_readings_and_holds.py` (14 — issues #29/#30), `test_ocr_high_resolution.py` (7 — 4K text, long lines, all-text tiling), `test_person_rfdetr.py` (11 — RF-DETR decode, GPU check, auto-fetch gates, person threshold), `test_export_save_as.py` (26 — runs the REAL embedded Save As JS under Node.js 18+, sliced out of APP_JS by marker strings: `function shellHtml(j)`/`async function refresh()`/`let EXPORT_NAMES`/`function exportDownloadStarted` — renaming those breaks the tests; Node must be on PATH). Run the WHOLE suite with `python -m pytest -q` (240 tests) — `pytest test_openscrub.py` alone skips this folder. Shipped in the sdist only, never the wheel. |
 | `deploy/` | App-store submission kit: winget/CasaOS/Runtipi/TrueNAS/Umbrel/Portainer/CapRover/Coolify manifests + a novice-friendly submission guide (deploy/README.md). Platforms with their own reverse proxy get `--http` in the command; direct-port platforms keep default TLS. Bump pinned versions at submission time. |
 | `tools/make_icons.py` | Regenerates every icon/logo asset from `assets/badge_master.png`. |
 | `tools/make_wordmark.py` | Regenerates the typeset Poppins wordmarks (navy + white). |
@@ -121,8 +121,7 @@ Key classes/functions (locate with grep, line numbers drift):
   /api/model_status). PLATE SELF-HEALS (#18): run_scan calls
   `autofetch_plate_model` when plates are selected and nothing resolves —
   unattended fetch is gated on recommended + permissive license
-  (MIT/Apache/BSD) + a PINNED sha256 (never TOFU, never AGPL — person
-  models stay manual). Docker images bake the recommended plate model
+  (MIT/Apache/BSD) + a PINNED sha256 (never TOFU, never AGPL). Docker images bake the recommended plate model
   (prefetch key `plate_t640`, pinned to the registry by the sync test).
   run_scan's INERT-CATEGORY GUARD then warns loudly per selected
   category whose detector has no model, and REFUSES the scan when EVERY
@@ -161,12 +160,41 @@ Key classes/functions (locate with grep, line numbers drift):
   body ("person (full body)"; SFace grouping stays face-only). INERT
   without a model (exactly like plates); `--person-model` →
   `$OPENSCRUB_PERSON_MODEL` → `models/person_yolov8.onnx` → registry
-  ids. `--person-threshold` default 0.5. Registry models are YOLO11
+  ids. `--person-threshold` default 0.25 (PERSON_THRESH; 0.5 before
+  v1.0.102). The YOLO registry models are YOLO11
   n/s/m-seg + YOLOv8n-seg ONNX (HF mirrors, PRE-pinned sha256, validated
-  on real footage at authoring; n/s/m are the Fast/Balanced/Accurate
-  quality-tier picks — the s and m tiers find frame-edge/partial people
-  the nano provably misses) — AGPL-3.0, registry-download only, never
+  on real footage at authoring; n is the Fast quality tier; Balanced and
+  Accurate use RF-DETR since v1.0.102) — AGPL-3.0, registry-download only, never
   bundled.
+- RF-DETR PERSON MODEL (v1.0.102, `rf-detr-seg-nano`, Apache-2.0): the
+  recommended person model. `_is_rfdetr_seg` recognizes the file by its
+  output names; `_load_special` (hook on PlateDetector) loads it on
+  onnxruntime only. Differences from YOLO-seg: input squeezed to a
+  312 px SQUARE (not letterboxed), ImageNet normalization, scores on
+  COCO's 91 original ids (`COCO91_IDS` maps to the 80-class ids used
+  everywhere else), whole-picture mask logits, NMS only for duplicates
+  (RF_NMS 0.6 — 0.45 lost people standing behind someone).
+  `_mask_row` is the shared mask->polygon tail (YOLO output verified
+  byte-identical after the refactor). ALWAYS pass `det.tile_input` (640
+  for RF-DETR), never `det.INPUT`, to `_maybe_tiled` — 312 would mean ten
+  passes per 1080p frame. GPU CHECK: on any non-CPU provider
+  `_rf_same_answer` compares one test picture with the CPU at load and
+  drops to CPU loudly on disagreement (only OpenVINO's CPU device was
+  testable here; CUDA/DirectML/Intel GPU were not). The file is a
+  third-party conversion (Younicorn on HF, URL pinned to a commit) whose
+  outputs were verified against Roboflow's weights.
+  AUTO-FETCH: `autofetch_model(kind)`/`autofetchable_model(kind)` serve
+  plates and persons; the person fetch is skipped when --categories was
+  not given (`_DefaultCategories` marker) — a bare CLI run must not start
+  blurring whole bodies because a download appeared.
+  Measured, people missed (coverage < 60% of the torso area): 70 frames
+  of 7 MOT17 1080p scenes, tiled: YOLO11n@0.5 (old default) 34.5%,
+  YOLO11n@0.25 14.0%, YOLO11s 14.0%, YOLO11m 12.3%, RF-DETR@0.25 5.6%
+  (@0.35 13.3%); stray blurs/frame 0.1 / 0.5 / 0.5 / 0.4 / 2.3 (0.7); CPU
+  time 1x / 1x / 1.7x / 3.6x / 1.7x. 300 COCO photos (713 people): old
+  default 34% missed, RF-DETR 6%. Screens: 84 -> 30 of 147 missed.
+  Dropping tracks whose confidence never peaks was tried to cut review
+  cards and REJECTED (missed people 4.8 -> 6.8%).
 - `detect_phi` — text-category detection over OCR line dicts. Word-loop
   order matters: card (Luhn-gated) before apikey before SSN. The `mrn`
   ID-number category is BRING-YOUR-OWN-REGEX: `--mrn-regex` defaults to
@@ -1010,8 +1038,8 @@ defined — there was a real UnboundLocalError from ordering once.
 - Detection-quality tiers (`QUALITY_TIERS` + `/api/quality_tier`,
   Settings card ABOVE the models panel): one click maps to per-kind
   model selections — fast = built-in YuNet + yolo11n-seg + t-640 plate;
-  balanced = centerface + yolo11s-seg + t-640; accurate = centerface +
-  yolo11m-seg + s-608. Apply runs in a background thread that downloads
+  balanced = centerface + rf-detr-seg-nano + t-640; accurate = centerface
+  + rf-detr-seg-nano + s-608. Apply runs in a background thread that downloads
   any missing model FIRST and only then writes that kind's selection
   (fail closed — a failed download leaves the previous selection
   pointing at a file that exists). UI shows scan-time multiples +
@@ -1026,6 +1054,9 @@ defined — there was a real UnboundLocalError from ordering once.
   fail-open), garbage -> 0.35; run_scan logs a loud trade-off NOTE when
   it's above the 0.35 default. Added after a fork user saw hands/labels
   flagged as plates with no web control (issue #21).
+- Person threshold (Advanced "Person threshold", `psthr` ->
+  `person_threshold`, v1.0.102): same clamp via `_threshold`; it also
+  drives screens and turned heads.
 - HELP TIPS: every Advanced control has a `<span class="qm" data-tip=…>?`
   (test_every_advanced_setting_has_a_help_tip enforces it — a new
   Advanced setting needs one). data-tip text must contain no double
@@ -1144,7 +1175,7 @@ python -c "import ast; ast.parse(open('openscrub.py').read())"   # each edited .
 #   PAGE now holds TWO <script> blocks (editor + app) sharing one global
 #   scope — join them so duplicate top-level declarations are caught too:
 #   python -c "import openscrub_web as w, re; open('/tmp/p.js','w').write('\n'.join(re.findall(r'<script>(.*?)</script>', w.PAGE, re.S)))" && node --check /tmp/p.js
-python -m pytest -q          # 229 tests (test_openscrub.py + tests/), all green
+python -m pytest -q          # 240 tests (test_openscrub.py + tests/), all green
 python -m build          # FULL build (sdist->wheel), NEVER just `-w`:
                          # the wheel is built FROM the sdist in CI, so any
                          # file the wheel force-includes must be in the

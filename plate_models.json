@@ -23,7 +23,7 @@
       "source_url": "https://github.com/ankandrew/open-image-models",
       "attribution": "Model: ankandrew/open-image-models (MIT, Copyright (c) 2024 ankandrew). The upstream project does not publish its training dataset or that dataset's license.",
       "download_url": "https://github.com/ankandrew/open-image-models/releases/download/assets/yolo-v9-s-608-license-plates-end2end.onnx",
-      "sha256": "",
+      "sha256": "2b878b38d9aa07b6ddc3ea75c4ffcb39869bc5c218e0a14002f60ab2f7b0be9a",
       "notes": "mAP50 0.966 (highest). Slightly slower; best for stills or when accuracy matters most.",
       "recommended": false
     },
@@ -36,7 +36,7 @@
       "source_url": "https://github.com/ankandrew/open-image-models",
       "attribution": "Model: ankandrew/open-image-models (MIT, Copyright (c) 2024 ankandrew). The upstream project does not publish its training dataset or that dataset's license.",
       "download_url": "https://github.com/ankandrew/open-image-models/releases/download/assets/yolo-v9-t-256-license-plates-end2end.onnx",
-      "sha256": "",
+      "sha256": "938a34ce868da69432fd5a872f24337b86e3dc8753426e16ae18163f615c2a2c",
       "notes": "mAP50 0.858. Fastest; use for real-time-ish passes or lower-power machines. Lower recall on small/distant plates.",
       "recommended": false
     }

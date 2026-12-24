@@ -1,9 +1,23 @@
 {
-  "_comment": "Curated full-body person models for the 'person' category. These are SEGMENTATION models: the engine masks each person's exact body silhouette (MaskAnyone-style), not a bounding box. ONNX exports mirrored on Hugging Face; downloads are SHA-256 verified against the pinned hashes below (computed from the exact files validated during development). NOTE the AGPL-3.0 license on the YOLO-seg family: models are downloaded on demand and NEVER bundled with OpenScrub (same policy as the non-commercial SCRFD face model) - the license badge is shown in the model picker so users can make their own call.",
+  "_comment": "Curated full-body person models for the 'person' category (also used for 'screen' and object tracking). These are SEGMENTATION models: the engine masks each person's exact body silhouette, not a bounding box. Downloads are SHA-256 verified against the pinned hashes below (computed from the exact files validated during development). The recommended RF-DETR model is Apache-2.0: it ships in the Docker images and downloads by itself elsewhere. The YOLO-seg models are AGPL-3.0: downloaded only on request and NEVER bundled with OpenScrub.",
   "models": [
     {
+      "id": "rf-detr-seg-nano",
+      "label": "RF-DETR Seg Nano (finds the most people)",
+      "license": "Apache-2.0",
+      "family": "rfdetr-seg",
+      "input_size": 312,
+      "size_mb": 123,
+      "source_url": "https://huggingface.co/Roboflow/rf-detr-seg-nano",
+      "attribution": "Model: Roboflow RF-DETR Seg Nano (Apache-2.0). ONNX conversion by Younicorn on Hugging Face, checked against Roboflow's own weights.",
+      "download_url": "https://huggingface.co/Younicorn/rf-detr-seg-nano-ONNX/resolve/ca884e906b9efdcad02547547202cdad3dd50af7/onnx/model.onnx",
+      "sha256": "c97d7fa779f7d3d94b16cf693904e46db0ff826350d50c65f067d0d3fbad99a8",
+      "notes": "123 MB. Traces each person's exact outline. In our test on 70 labelled 1080p street frames it missed 6% of people, against 14% for YOLO11n and YOLO11s and 12% for YOLO11m, at about 1.7x the scan time of YOLO11n on a CPU. It also picks up more reflections and tiny background figures, so review can show more cards. Its Apache-2.0 license allows commercial use. Used by the Balanced and Accurate quality tiers.",
+      "recommended": true
+    },
+    {
       "id": "yolo11n-seg-person",
-      "label": "YOLO11n-seg (silhouette masks - recommended)",
+      "label": "YOLO11n-seg (smallest and fastest)",
       "license": "AGPL-3.0",
       "family": "yolo-seg",
       "input_size": 640,
@@ -11,12 +25,12 @@
       "attribution": "Ultralytics YOLO11 segmentation (AGPL-3.0), standard ONNX export mirrored by mantaur on Hugging Face.",
       "download_url": "https://huggingface.co/mantaur/yolo11n-seg/resolve/main/yolo11n-seg.onnx",
       "sha256": "2a35e71f92bd9a5005b70581f841a3db84807bd0c9e6e8c66304483ba3a6cf5f",
-      "notes": "11 MB. Segments each person's exact body outline - only the silhouette is redacted, the background around them stays sharp. COCO-trained; OpenScrub keeps only the person class.",
-      "recommended": true
+      "notes": "11 MB. The smallest and quickest choice, used by the Fast quality tier. Segments each person's exact body outline, but misses more small, distant and partly hidden people than RF-DETR.",
+      "recommended": false
     },
     {
       "id": "yolo11s-seg-person",
-      "label": "YOLO11s-seg (higher accuracy - ~2x slower)",
+      "label": "YOLO11s-seg (middle size - ~1.7x slower than nano)",
       "license": "AGPL-3.0",
       "family": "yolo-seg",
       "input_size": 640,
@@ -24,12 +38,12 @@
       "attribution": "Ultralytics YOLO11 segmentation (AGPL-3.0), standard ONNX export mirrored by mobilint on Hugging Face.",
       "download_url": "https://huggingface.co/mobilint/YOLO11s-seg/resolve/main/yolo11s-seg.onnx",
       "sha256": "340a164246b60f73ce0640cd02aa543345964139399c247f34ef1c52a57b8afa",
-      "notes": "39 MB. Small-tier model (COCO mask mAP 37.8 vs 32.0 for the nano): finds small, distant and partly hidden people the nano model misses, at roughly 2x its inference cost. The 'Balanced' quality tier.",
+      "notes": "39 MB. A middle-sized YOLO11, about as slow as RF-DETR Seg Nano, which finds more people.",
       "recommended": false
     },
     {
       "id": "yolo11m-seg-person",
-      "label": "YOLO11m-seg (highest accuracy - ~3x slower)",
+      "label": "YOLO11m-seg (large - ~3.6x slower than nano)",
       "license": "AGPL-3.0",
       "family": "yolo-seg",
       "input_size": 640,
@@ -37,7 +51,7 @@
       "attribution": "Ultralytics YOLO11 segmentation (AGPL-3.0), standard ONNX export mirrored by mobilint on Hugging Face.",
       "download_url": "https://huggingface.co/mobilint/YOLO11m-seg/resolve/main/yolo11m-seg.onnx",
       "sha256": "4de4022753f22266a80d361ae0a777a82be4d16286b68b1d9e1ba92b030d3c96",
-      "notes": "86 MB. Medium-tier model (COCO mask mAP 41.5): best recall on hard footage - crowds, occlusion, frame-edge subjects - at roughly 3x the nano's inference cost. The 'Accurate' quality tier; strongly recommended on a GPU.",
+      "notes": "86 MB. The largest YOLO11 option here, at roughly 3.6x the nano's scan time. RF-DETR Seg Nano found more people in less time in our test; use this if RF-DETR gives odd results on your footage.",
       "recommended": false
     },
     {

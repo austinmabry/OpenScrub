@@ -38,7 +38,7 @@ from dataclasses import dataclass, asdict
 import cv2
 import numpy as np
 
-VERSION = "1.0.101"
+VERSION = "1.0.102"
 
 # ----------------------------------------------------------------------------
 # OCR backends
@@ -5019,6 +5019,15 @@ def model_registry_path(kind="plate"):
             new = [m for m in shipped.get("models", [])
                    if m.get("id") not in have]
             changed = bool(new)
+            if any(m.get("recommended") for m in new):
+                # a release introduced a new recommended model: the entry
+                # it replaces stops being recommended, or the copy would
+                # carry two
+                still = {m.get("id") for m in shipped.get("models", [])
+                         if m.get("recommended")}
+                for m in mine.get("models", []):
+                    if m.get("recommended") and m.get("id") not in still:
+                        m["recommended"] = False
             if new:
                 mine.setdefault("models", []).extend(new)
             # a release can CORRECT an existing entry's documentation (a
@@ -5033,6 +5042,12 @@ def model_registry_path(kind="plate"):
                 s = shipped_by_id.get(m.get("id"))
                 if not s:
                     continue
+                # a pin the user's copy never had is FILLED from the
+                # release (same URL only); an existing one is never touched
+                if (not (m.get("sha256") or "").strip() and s.get("sha256")
+                        and m.get("download_url") == s.get("download_url")):
+                    m["sha256"] = s["sha256"]
+                    changed = True
                 for k in _REGISTRY_DOC_FIELDS:
                     if k in s and m.get(k) != s[k]:
                         m[k] = s[k]
@@ -5132,14 +5147,25 @@ def download_plate_model(entry, dest_dir=None, cb=None, progress=None):
                           progress=progress)
 
 
-def autofetch_plate_model(cb=None):
-    """Fetch the RECOMMENDED plate model unattended, YuNet-style, and
+def autofetchable_model(kind):
+    """The registry entry an unattended download may use for `kind`, or
+    None. Gated on THREE properties: recommended, a permissive license
+    (MIT/Apache/BSD — AGPL and non-commercial models must stay an explicit
+    user choice), and a PINNED sha256 (the TOFU first-download pin is a
+    user decision, not an automatic one)."""
+    for m in load_model_registry(kind):
+        if (m.get("recommended") and (m.get("sha256") or "").strip()
+                and str(m.get("license", "")).lower().startswith(
+                    ("mit", "apache", "bsd"))):
+            return m
+    return None
+
+
+def autofetch_model(kind, cb=None):
+    """Fetch the RECOMMENDED model for `kind` unattended, YuNet-style, and
     return its path — or None on any failure (never raises; the caller
-    degrades to the fail-closed inert-category guard). Unattended fetch
-    is gated on THREE properties of the registry entry: recommended, a
-    permissive license (MIT/Apache/BSD — the AGPL person models must
-    stay an explicit user choice), and a PINNED sha256 (the TOFU
-    first-download pin is a user decision, not an automatic one).
+    degrades to the fail-closed inert-category guard). See
+    autofetchable_model for what may be fetched without asking.
     Issue #18: a plate-only job on a fresh Docker install scanned with
     no plate model and 'succeeded' having looked for nothing.
     OPENSCRUB_NO_AUTOFETCH=1 disables it (air-gapped installs, tests)."""
@@ -5147,21 +5173,27 @@ def autofetch_plate_model(cb=None):
         return None
     log = (cb.log if cb else print)
     try:
-        entry = next((m for m in load_model_registry("plate")
-                      if m.get("recommended")), None)
-        lic = str((entry or {}).get("license", "")).lower()
-        if (not entry or not (entry.get("sha256") or "").strip()
-                or not lic.startswith(("mit", "apache", "bsd"))):
+        entry = autofetchable_model(kind)
+        if entry is None:
             return None
-        log("      plate detector: no model installed — downloading the "
-            "recommended one (%s, %s, sha256-pinned, ~9 MB)…"
-            % (entry.get("id"), entry.get("license")))
-        return download_model(entry, "plate", cb=cb)
+        log("      %s detector: no model installed — downloading the "
+            "recommended one (%s, %s, sha256-pinned%s)…"
+            % (kind, entry.get("id"), entry.get("license"),
+               ", ~%s MB" % entry["size_mb"] if entry.get("size_mb")
+               else ""))
+        return download_model(entry, kind, cb=cb)
     except Exception as e:
-        log("      plate detector: automatic download failed (%s) — "
-            "download one in Settings → Detection models, or see "
-            "PLATES.md." % e)
+        log("      %s detector: automatic download failed (%s) — "
+            "download one in Settings → Detection models." % (kind, e))
         return None
+
+
+def autofetch_plate_model(cb=None):
+    return autofetch_model("plate", cb)
+
+
+def autofetch_person_model(cb=None):
+    return autofetch_model("person", cb)
 
 
 COCO_NAMES = (
@@ -5244,6 +5276,8 @@ class PlateDetector:
                         self.MODEL_ENV))
             return
         base = os.path.basename(found)
+        if self._load_special(found):
+            return
         # Backend 1 — OpenCV DNN. Handles raw YOLO detect heads (1,5,8400) and
         # any graph OpenCV can build; fast, and honours the app's CUDA target.
         # OpenCV prints a red ERROR to stderr when it can't build a node (e.g.
@@ -5336,6 +5370,16 @@ class PlateDetector:
                      "INACTIVE." % (self.LABEL, cv2_err, e, self.KIND))
             self.net = None
             self.ort = None
+
+    def _load_special(self, path):
+        """Hook for models that aren't YOLO exports. True = handled
+        (loaded, or rejected loudly)."""
+        return False
+
+    @property
+    def tile_input(self):
+        """Input size _maybe_tiled compares the frame with."""
+        return self.INPUT
 
     def _probe_blob(self):
         """A blank letterbox frame in onnxruntime input layout (NCHW RGB
@@ -6052,6 +6096,30 @@ class OnnxOcrBackend(OcrBackend):
 # shows everything on it): tv, laptop, cell phone
 SCREEN_CLASSES = (62, 63, 67)
 
+# Default confidence cutoff for person/screen detection. It was 0.5 until
+# v1.0.102: on 300 labelled COCO photos (713 people) that left 35% of the
+# people uncovered with the then-recommended model, against 19% at 0.25,
+# for 0.2% more of the picture wrongly blurred.
+PERSON_THRESH = 0.25
+
+# RF-DETR scores the 91 original COCO category ids; everything else here
+# uses the 80-class numbering (COCO_NAMES). Position = 80-class id.
+COCO91_IDS = tuple(i for i in range(1, 91) if i not in
+                   (12, 26, 29, 30, 45, 66, 68, 69, 71, 83))
+
+
+def _is_rfdetr_seg(path):
+    """True if the ONNX file is an RF-DETR segmentation export (its graph
+    names the outputs pred_boxes + pred_masks; no YOLO export does)."""
+    import mmap
+    try:
+        with open(path, "rb") as f, mmap.mmap(
+                f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            return (mm.find(b"pred_masks") != -1
+                    and mm.find(b"pred_boxes") != -1)
+    except Exception:
+        return False
+
 
 class PersonDetector(PlateDetector):
     """Full-BODY person detector: a face blur hides the face, but clothing,
@@ -6067,9 +6135,10 @@ class PersonDetector(PlateDetector):
     LABEL = "person detector"
     DEFAULT_BASE = "person_yolov8.onnx"
     WANT_CLASS = 0       # COCO class 0 = person
+    rfdetr = False       # an RF-DETR segmentation model is loaded
 
-    def __init__(self, cb=None, model_path=None, thresh=0.5, nms=0.45,
-                 expand=0.06, input_size=640):
+    def __init__(self, cb=None, model_path=None, thresh=PERSON_THRESH,
+                 nms=0.45, expand=0.06, input_size=640):
         super().__init__(cb, model_path=model_path, thresh=thresh, nms=nms,
                          expand=expand, input_size=input_size)
         # segmentation models (YOLO -seg exports) have a SECOND output: the
@@ -6112,9 +6181,142 @@ class PersonDetector(PlateDetector):
                 self.log("      person detector: could not open the "
                          "segmentation model with onnxruntime (%s) — "
                          "falling back to BOX masks via OpenCV DNN." % e)
-        if self.seg:
+        if self.seg or self.rfdetr:
+            self.seg = True
             self.log("      person detector: segmentation model — masking "
                      "body silhouettes, not boxes")
+
+    # -- RF-DETR segmentation (Apache-2.0; recommended since v1.0.102) --
+    RF_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
+    RF_STD = np.array([0.229, 0.224, 0.225], np.float32)
+    # a DETR needs no NMS by design, but a low cutoff lets a few duplicate
+    # queries through, and each would become its own review card. On 180
+    # labelled photos 0.6 removed half of them without losing anyone;
+    # 0.45 (the YOLO value) lost people standing behind someone else.
+    RF_NMS = 0.6
+
+    @property
+    def tile_input(self):
+        # RF-DETR's 312 px input finds what the 640 px YOLOs find, so it
+        # tiles like a 640 model — taken literally, 312 would mean ten
+        # passes over every 1080p frame instead of five
+        return max(640, self.INPUT) if self.rfdetr else self.INPUT
+
+    def _load_special(self, path):
+        if not _is_rfdetr_seg(path):
+            return False
+        base = os.path.basename(path)
+        try:
+            sess = _ort_session(path)
+            prov = sess.get_providers()[0]
+            if prov != "CPUExecutionProvider":
+                # a GPU runtime that can't run this graph — or runs it
+                # and gets a different answer — must not decide who gets
+                # blurred: check it against the CPU once, at load
+                import onnxruntime as ort
+                cpu = ort.InferenceSession(
+                    path, providers=["CPUExecutionProvider"])
+                try:
+                    self._rf_same_answer(sess, cpu)
+                except Exception as e:
+                    self.log("      person detector: %s can't be trusted "
+                             "with this model (%s) — running it on the CPU "
+                             "(slower)" % (prov, str(e)[:160]))
+                    sess = cpu
+            self._rf_bind(sess)
+            self._find_rfdetr(np.full((48, 64, 3), 114, np.uint8))
+            self.log("      person detector: loaded %s (onnxruntime, %s)"
+                     % (base, sess.get_providers()[0]))
+        except Exception as e:
+            self.ort = None
+            self.rfdetr = False
+            self.log("      person detector: failed to load %s (%s). "
+                     "person category INACTIVE." % (base, e))
+        return True
+
+    def _rf_bind(self, sess):
+        inp = sess.get_inputs()[0]
+        self.INPUT = int(inp.shape[2])
+        self._ort_in = inp.name
+        self._ort_out = ["logits", "pred_boxes", "pred_masks"]
+        self.ort = sess
+        self.rfdetr = True
+
+    def _rf_same_answer(self, sess, ref):
+        """Raise unless both sessions agree on a fixed test picture.
+        Compared as sorted values: query order may legitimately differ."""
+        n = int(ref.get_inputs()[0].shape[2])
+        rng = np.random.default_rng(0)
+        pic = cv2.resize(rng.random((9, 9, 3)).astype(np.float32), (n, n),
+                         interpolation=cv2.INTER_CUBIC)
+        x = ((pic - self.RF_MEAN) / self.RF_STD).transpose(2, 0, 1)[None]
+        names = ["logits", "pred_boxes", "pred_masks"]
+        a, b = [s_.run(names, {ref.get_inputs()[0].name:
+                               np.ascontiguousarray(x, np.float32)})
+                for s_ in (sess, ref)]
+        for name, u, v, tol in zip(names, a, b, (0.5, 0.05, 0.05)):
+            u, v = (np.asarray(q, np.float32)[0] for q in (u, v))
+            if u.shape != v.shape or not np.isfinite(u).all():
+                raise RuntimeError("bad %s output" % name)
+            if name == "logits":
+                u, v = u.max(1), v.max(1)
+            elif name == "pred_masks":      # share of the picture masked
+                u, v = ((q > 0).mean((1, 2)) for q in (u, v))
+            off = float(np.abs(np.sort(u, 0) - np.sort(v, 0)).mean())
+            if off > tol:
+                raise RuntimeError("%s differ from the CPU by %.2f"
+                                   % (name, off))
+
+    def _find_rfdetr(self, frame):
+        h, w = frame.shape[:2]
+        n = self.INPUT
+        shrink = max(h, w) > n
+        x = cv2.resize(frame, (n, n), interpolation=(
+            cv2.INTER_AREA if shrink else cv2.INTER_LINEAR))
+        x = (x[:, :, ::-1].astype(np.float32) / 255.0
+             - self.RF_MEAN) / self.RF_STD
+        logits, boxes, masks = self.ort.run(self._ort_out, {
+            self._ort_in: np.ascontiguousarray(x.transpose(2, 0, 1)[None],
+                                               np.float32)})
+        return self._decode_rfdetr(logits, boxes, masks, w, h)
+
+    def _decode_rfdetr(self, logits, boxes, masks, w, h):
+        """Pure (unit-testable): RF-DETR outputs -> silhouette rows, the
+        same shape _decode_seg returns. logits (1,Q,91) are per-class
+        sigmoid scores on COCO's original ids, boxes (1,Q,4) are
+        normalized cx,cy,w,h, masks (1,Q,mh,mw) are logits over the WHOLE
+        picture (it is squeezed to a square, not letterboxed)."""
+        p = 1.0 / (1.0 + np.exp(-np.asarray(logits, np.float32)[0]))
+        p = p[:, list(COCO91_IDS)]                  # -> 80-class ids
+        if self.want_any:
+            kls = p.argmax(1)
+        else:
+            kls = np.full(len(p), self.WANT_CLASS or 0)
+        score = p[np.arange(len(p)), kls]
+        keep = np.where(score >= self.thresh)[0]
+        if not len(keep):
+            return []
+        # work on a canvas like the YOLO path's: long side 640, true aspect
+        s = 640.0 / max(h, w)
+        cw, ch = max(1, int(round(w * s))), max(1, int(round(h * s)))
+        bx = np.asarray(boxes, np.float32)[0]
+        rects = []
+        for i in keep:
+            cx, cy, bw, bh = (float(v) for v in bx[i])
+            rects.append([int((cx - bw / 2) * cw), int((cy - bh / 2) * ch),
+                          int(bw * cw), int(bh * ch)])
+        off = [[r[0] + int(kls[i]) * 8192, r[1] + int(kls[i]) * 8192,
+                r[2], r[3]] for r, i in zip(rects, keep)]
+        idxs = cv2.dnn.NMSBoxes(off, [float(score[i]) for i in keep],
+                                self.thresh, self.RF_NMS)
+        res = []
+        for j in np.array(idxs).flatten():
+            i = keep[j]
+            m = cv2.resize(np.asarray(masks[0][i], np.float32), (cw, ch))
+            row = self._mask_row(m > 0, rects[j], s, w, h, float(score[i]))
+            if row is not None:
+                res.append(row + (int(kls[i]),) if self.want_any else row)
+        return res
 
     def find_classes(self, frame, scale=1.0, classes=SCREEN_CLASSES):
         """Detections for OTHER COCO classes from the same loaded model
@@ -6137,6 +6339,8 @@ class PersonDetector(PlateDetector):
     def find(self, frame, detect_scale=1.0):
         """-> [(x1,y1,x2,y2,conf[,polys])] — 6th element (silhouette
         contours normalized to the box) present only for -seg models."""
+        if self.rfdetr:
+            return self._find_rfdetr(frame)
         if not self.seg:
             return super().find(frame, detect_scale)
         if self.net is None and self.ort is None:
@@ -6232,46 +6436,55 @@ class PersonDetector(PlateDetector):
             m = (coefs[i] @ P).reshape(ph, pw)
             m = 1.0 / (1.0 + np.exp(-m))
             m = cv2.resize(m, (self.INPUT, self.INPUT))
-            x1i, y1i = max(0, bx), max(0, by)
-            x2i = min(self.INPUT, bx + bw)
-            y2i = min(self.INPUT, by + bh)
-            if x2i <= x1i or y2i <= y1i:
-                continue
-            # crop the mask to the EXPANDED region the polygons are
-            # normalized to, not the tight box — the tight crop CLIPPED
-            # body parts the mask knew about (a real dog's snout stayed
-            # unblurred at the box edge during an occlusion pass)
-            px_ = int(bw * self.expand)
-            py_ = int(bh * self.expand)
-            mx1, my1 = max(0, bx - px_), max(0, by - py_)
-            mx2 = min(self.INPUT, bx + bw + px_)
-            my2 = min(self.INPUT, by + bh + py_)
-            mask = np.zeros((self.INPUT, self.INPUT), np.uint8)
-            mask[my1:my2, mx1:mx2] = (m[my1:my2, mx1:mx2] > 0.5)                 .astype(np.uint8)
-            # expanded box in frame coordinates (this becomes cbox)
-            fx1, fy1, fx2, fy2 = x1i / s, y1i / s, x2i / s, y2i / s
-            ex = (fx2 - fx1) * self.expand
-            ey = (fy2 - fy1) * self.expand
-            rx1, ry1 = max(0.0, fx1 - ex), max(0.0, fy1 - ey)
-            rx2 = min(float(w), fx2 + ex)
-            ry2 = min(float(h), fy2 + ey)
-            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_SIMPLE)
-            polys = []
-            for c in cnts:
-                if cv2.contourArea(c) < 16:
-                    continue
-                c = cv2.approxPolyDP(c, 2.0, True).reshape(-1, 2)
-                c = c.astype(np.float64) / s          # to frame coords
-                qx = (c[:, 0] - rx1) / max(1e-6, rx2 - rx1)
-                qy = (c[:, 1] - ry1) / max(1e-6, ry2 - ry1)
-                polys.append(tuple(
-                    (round(float(a), 4), round(float(b), 4))
-                    for a, b in zip(qx, qy)))
-            row = (rx1, ry1, rx2, ry2, round(scores[i], 3),
-                   tuple(polys))
-            res.append(row + (klss[i],) if self.want_any else row)
+            row = self._mask_row(m > 0.5, boxes[i], s, w, h, scores[i])
+            if row is not None:
+                res.append(row + (klss[i],) if self.want_any else row)
         return res
+
+    def _mask_row(self, m, box, s, w, h, score):
+        """One detection -> (x1,y1,x2,y2,score,polys), shared by every
+        silhouette decoder. m: boolean mask on a canvas that is the frame
+        scaled by s; box: [x,y,w,h] on that canvas. None if the box lies
+        outside it."""
+        mh, mw = m.shape[:2]
+        bx, by, bw, bh = box
+        x1i, y1i = max(0, bx), max(0, by)
+        x2i = min(mw, bx + bw)
+        y2i = min(mh, by + bh)
+        if x2i <= x1i or y2i <= y1i:
+            return None
+        # crop the mask to the EXPANDED region the polygons are
+        # normalized to, not the tight box — the tight crop CLIPPED
+        # body parts the mask knew about (a real dog's snout stayed
+        # unblurred at the box edge during an occlusion pass)
+        px_ = int(bw * self.expand)
+        py_ = int(bh * self.expand)
+        mx1, my1 = max(0, bx - px_), max(0, by - py_)
+        mx2 = min(mw, bx + bw + px_)
+        my2 = min(mh, by + bh + py_)
+        mask = np.zeros((mh, mw), np.uint8)
+        mask[my1:my2, mx1:mx2] = m[my1:my2, mx1:mx2].astype(np.uint8)
+        # expanded box in frame coordinates (this becomes cbox)
+        fx1, fy1, fx2, fy2 = x1i / s, y1i / s, x2i / s, y2i / s
+        ex = (fx2 - fx1) * self.expand
+        ey = (fy2 - fy1) * self.expand
+        rx1, ry1 = max(0.0, fx1 - ex), max(0.0, fy1 - ey)
+        rx2 = min(float(w), fx2 + ex)
+        ry2 = min(float(h), fy2 + ey)
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+        polys = []
+        for c in cnts:
+            if cv2.contourArea(c) < 16:
+                continue
+            c = cv2.approxPolyDP(c, 2.0, True).reshape(-1, 2)
+            c = c.astype(np.float64) / s          # to frame coords
+            qx = (c[:, 0] - rx1) / max(1e-6, rx2 - rx1)
+            qy = (c[:, 1] - ry1) / max(1e-6, ry2 - ry1)
+            polys.append(tuple(
+                (round(float(a), 4), round(float(b), 4))
+                for a, b in zip(qx, qy)))
+        return (rx1, ry1, rx2, ry2, round(score, 3), tuple(polys))
 
 
 def _nms_boxes(boxes, thr=0.4):
@@ -7285,6 +7498,10 @@ def normalize_vfr(args, cb):
 # Pipeline
 # ----------------------------------------------------------------------------
 
+class _DefaultCategories(str):
+    """Marks --categories as not given: the user took the default list."""
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description="Blur PII in videos and screen recordings (scroll-aware, no name list needed).")
     ap.add_argument("video", nargs="?", help="input video (omit only with --batch)")
@@ -7387,9 +7604,11 @@ def build_parser():
                          "for models/person_yolov8.onnx or "
                          "$OPENSCRUB_PERSON_MODEL. The person (full-body "
                          "blur) category is inactive without a model.")
-    ap.add_argument("--person-threshold", type=float, default=0.5,
-                    help="person detector confidence cutoff (0-1). "
-                         "Default 0.5.")
+    ap.add_argument("--person-threshold", type=float,
+                    default=PERSON_THRESH,
+                    help="person/screen detector confidence cutoff (0-1). "
+                         "Lower finds more people but risks false blurs. "
+                         "Default 0.25.")
     ap.add_argument("--face-threshold", type=float, default=0.6,
                     help="face detector confidence cutoff (0-1). Lower catches "
                          "more faces but risks false positives; higher is "
@@ -7567,7 +7786,7 @@ def build_parser():
     ap.add_argument("--vfr", choices=["auto", "ignore"], default="auto",
                     help="auto: detect variable frame rate and normalize to "
                          "CFR before processing (default); ignore: skip check")
-    ap.add_argument("--categories", default="name,dob,phone,ssn,email,address,card,apikey,ipaddr,plate,face,person,qrcode,screen")
+    ap.add_argument("--categories", default=_DefaultCategories("name,dob,phone,ssn,email,address,card,apikey,ipaddr,plate,face,person,qrcode,screen"))
     return ap
 
 
@@ -7851,12 +8070,28 @@ def run_scan(args, cb=None):
             and autofetch_plate_model(cb)):
         plater = PlateDetector(cb,
                                thresh=getattr(args, "plate_threshold", 0.35))
+    need_person = ("person" in cats or "screen" in cats
+                   or (getattr(args, "face_heads", False)
+                       and "face" in cats))
+    person_thr = getattr(args, "person_threshold", PERSON_THRESH)
     personer = (PersonDetector(cb,
                                model_path=getattr(args, "person_model", None),
-                               thresh=getattr(args, "person_threshold", 0.5))
-                if ("person" in cats or "screen" in cats
-                    or (getattr(args, "face_heads", False)
-                        and "face" in cats)) else None)
+                               thresh=person_thr) if need_person else None)
+    # the recommended person model is Apache-2.0 and pinned, so it
+    # self-heals like the plate model — but only when it was ASKED for: a
+    # bare CLI run lists person/screen in its default categories, and must
+    # not start blurring whole people because a download appeared
+    if (personer is not None and not personer.available()
+            and not getattr(args, "person_model", None)
+            and (not isinstance(args.categories, _DefaultCategories)
+                 or getattr(args, "face_heads", False))
+            and autofetch_person_model(cb)):
+        personer = PersonDetector(cb, thresh=person_thr)
+    if personer is not None and person_thr > PERSON_THRESH:
+        cb.log("      person threshold %.2f (default %.2f): fewer false "
+               "blurs, but people and screens the detector is less sure of "
+               "are NOT blurred — check the output carefully"
+               % (person_thr, PERSON_THRESH))
     qrer = QRDetector(cb) if "qrcode" in cats else None
     texter = TextRegionDetector(cb) if "anytext" in cats else None
     detect_scale = float(getattr(args, "detect_scale", 1.0) or 1.0)
@@ -8148,7 +8383,7 @@ def run_scan(args, cb=None):
     dense_stride = max(1, int(getattr(args, "dense_face_stride", 1) or 1))
     tile_mode = getattr(args, "tile", "auto") or "auto"
     if tile_mode != "off" and (plater or personer):
-        _insz = max((det.INPUT for det in (plater, personer) if det),
+        _insz = max((det.tile_input for det in (plater, personer) if det),
                     default=640)
         if vw and max(vw, vh) / _insz >= 2.6 or tile_mode == "on":
             cb.log("      tiled detection: frame %dpx vs model input %d — "
@@ -8317,7 +8552,7 @@ def run_scan(args, cb=None):
             _bzr = _bsc.get("person")
             person_rows = (_maybe_tiled(
                 lambda fr_: personer.find(fr_, detect_scale),
-                frame, personer.INPUT, tile_mode)
+                frame, personer.tile_input, tile_mode)
                 if "person" in _bsc else [])
             for det_row in person_rows:
                 bx1, by1, bx2, by2, bconf = det_row[:5]
@@ -8367,7 +8602,7 @@ def run_scan(args, cb=None):
             for det_row in (
                     _maybe_tiled(
                         lambda fr_: personer.find_classes(fr_, detect_scale),
-                        frame, personer.INPUT, tile_mode)
+                        frame, personer.tile_input, tile_mode)
                     if "screen" in _ssc else []):
                 sx1, sy1, sx2, sy2, sconf = det_row[:5]
                 spoly = det_row[5] if len(det_row) > 5 else ()
@@ -8424,7 +8659,7 @@ def run_scan(args, cb=None):
                 if person_rows is None:
                     person_rows = _maybe_tiled(
                         lambda fr_: personer.find(fr_, detect_scale),
-                        frame, personer.INPUT, tile_mode)
+                        frame, personer.tile_input, tile_mode)
                 hhold = 0.3 * max(1, dense_stride) / fps
                 for row in person_rows:
                     hb = _head_box(row)
@@ -8958,7 +9193,7 @@ def run_scan(args, cb=None):
                    "follows the region, not a body-shaped silhouette. "
                    "For silhouette tracking, open Settings (gear) → "
                    "Detection models → Person and download a model "
-                   "(e.g. YOLO11n-seg), then re-run the scan.")
+                   "(e.g. RF-DETR Seg Nano), then re-run the scan.")
         tid = max([d.track for d in detections] + [n_tracks - 1]) + 1
         step_t = 2.0 / max(fps, 1.0)
         for (tt0, tt1, tbox, tref) in track_jobs:
