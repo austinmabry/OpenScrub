@@ -62,9 +62,10 @@ consoles) — but the engine is general-purpose.
   (blur, black fill, or mosaic follows the silhouette; the background
   around them stays sharp). A face blur hides a face, but clothing,
   build, and gait still identify someone — this hides the person.
-  Enabled by downloading a segmentation model in the web UI's Person
-  model panel (hash-verified, ~11 MB); each tracked person gets their
-  own review card.
+  The recommended model is in the Docker images and downloads by itself
+  elsewhere (hash-verified, 123 MB). Each clearly visible person gets
+  their own review card; tiny, brief and doubtful figures are blurred too
+  but share two folded groups, so a crowd doesn't bury you in cards.
 - **Blur license plates** — via an optional ONNX detector model
   (see [PLATES.md](PLATES.md)); plates re-detect every frame, so a plate
   crossing the frame stays covered.
@@ -673,8 +674,10 @@ so the suite must stay green on every change.
   settings Person panel. A command-line run that doesn't name its
   `--categories` never downloads it, so person stays inactive there and
   says so. Tuning: `--person-threshold` (default 0.25; lower finds more
-  people, higher gives fewer false blurs). Tracks are positional — someone
-  who leaves frame and returns gets a second review card.
+  people, higher gives fewer false blurs). People
+  are followed by outline and clothing colours; someone who returns after
+  more than a couple of seconds, or in another place, gets a second review
+  card.
 - **Config profiles** — `--config profile.yaml` loads per-environment
   settings (engine, categories, custom regexes, ignore regions…). CLI
   flags override the file.

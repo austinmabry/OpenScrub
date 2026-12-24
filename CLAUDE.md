@@ -27,7 +27,7 @@ target is Windows 10 + NVIDIA RTX 3060.
 | `openscrub_update.py` | `openscrub-update` command + web self-update backend: PyPI version check, sha256-verified sdist download, data-preserving folder update (PRESERVE set), TOFU pin carry-forward. Ships in the wheel. |
 | `openscrub_vault.py` | At-rest encryption for the job store: scrypt keystore, chunked AES-256-GCM files (`.osvault`), lock/unlock tree walkers. NO password reset by design. Ships in the wheel. Lock-on-shutdown lives in openscrub_web: a SIGTERM handler (docker stop; locks then os._exit — sys.exit is swallowed by cheroot) + an atexit hook (Ctrl+C; uses the import-time `_HERE` constant because `__file__` is gone during interpreter teardown — both failure modes were real and verified). Encryption must finish inside the container stop grace period (`docker stop -t 120`). |
 | `test_openscrub.py` | Main pytest suite (136 tests). Must stay green. |
-| `tests/` | Focused pytest files, mostly contributed by Tuomas Aho: `test_hdr_decoder_cleanup.py` (3 — real FFmpeg on a synthetic 64x64 10-bit PQ clip, skips without ffmpeg/libx265), `test_scan_options.py` (40 — /api/jobs intake), `test_nano_crypto.py` (3 — PR #28 by dhyabi2: Nano checksum, synthetic addresses from an independent spec encoder cross-checked against the network's burn account), `test_ocr_readings_and_holds.py` (14 — issues #29/#30), `test_ocr_high_resolution.py` (7 — 4K text, long lines, all-text tiling), `test_person_rfdetr.py` (11 — RF-DETR decode, GPU check, auto-fetch gates, person threshold), `test_export_save_as.py` (26 — runs the REAL embedded Save As JS under Node.js 18+, sliced out of APP_JS by marker strings: `function shellHtml(j)`/`async function refresh()`/`let EXPORT_NAMES`/`function exportDownloadStarted` — renaming those breaks the tests; Node must be on PATH). Run the WHOLE suite with `python -m pytest -q` (240 tests) — `pytest test_openscrub.py` alone skips this folder. Shipped in the sdist only, never the wheel. |
+| `tests/` | Focused pytest files, mostly contributed by Tuomas Aho: `test_hdr_decoder_cleanup.py` (3 — real FFmpeg on a synthetic 64x64 10-bit PQ clip, skips without ffmpeg/libx265), `test_scan_options.py` (40 — /api/jobs intake), `test_nano_crypto.py` (3 — PR #28 by dhyabi2: Nano checksum, synthetic addresses from an independent spec encoder cross-checked against the network's burn account), `test_ocr_readings_and_holds.py` (14 — issues #29/#30), `test_ocr_high_resolution.py` (7 — 4K text, long lines, all-text tiling), `test_person_rfdetr.py` (11 — RF-DETR decode, GPU check, auto-fetch gates, person threshold), `test_person_cards.py` (15 — welding covers every pixel, people never mixed, card groups, second look), `test_export_save_as.py` (26 — runs the REAL embedded Save As JS under Node.js 18+, sliced out of APP_JS by marker strings: `function shellHtml(j)`/`async function refresh()`/`let EXPORT_NAMES`/`function exportDownloadStarted` — renaming those breaks the tests; Node must be on PATH). Run the WHOLE suite with `python -m pytest -q` (255 tests) — `pytest test_openscrub.py` alone skips this folder. Shipped in the sdist only, never the wheel. |
 | `deploy/` | App-store submission kit: winget/CasaOS/Runtipi/TrueNAS/Umbrel/Portainer/CapRover/Coolify manifests + a novice-friendly submission guide (deploy/README.md). Platforms with their own reverse proxy get `--http` in the command; direct-port platforms keep default TLS. Bump pinned versions at submission time. |
 | `tools/make_icons.py` | Regenerates every icon/logo asset from `assets/badge_master.png`. |
 | `tools/make_wordmark.py` | Regenerates the typeset Poppins wordmarks (navy + white). |
@@ -195,6 +195,37 @@ Key classes/functions (locate with grep, line numbers drift):
   default 34% missed, RF-DETR 6%. Screens: 84 -> 30 of 147 missed.
   Dropping tracks whose confidence never peaks was tried to cut review
   cards and REJECTED (missed people 4.8 -> 6.8%).
+- PERSON REVIEW CARDS (v1.0.102): RF-DETR gave 100 cards on a 1.5 s mall
+  clip. Measured cause: 43 cards for 10 labelled people (tile halves +
+  overlap mix-ups) and 57 unlabelled, mostly REAL people 15-45 px tall
+  flickering in and out. Raising the threshold drops people and keeps the
+  duplicates. Four steps, NONE of which may uncover a pixel or turn a
+  blur off:
+  (1) `_weld_views` (via `_maybe_tiled(weld=True)`, person + screen):
+  rows from different views are one body when their outlines agree over
+  the area BOTH views saw, or one lies inside the other; rows separated
+  within one view are cannot-linked, also transitively. The welded row
+  carries every member's polygons (test: no pixel lost). Overlapping
+  polygons must be filled ONE fillPoly CALL EACH — one call over several
+  leaves even-odd HOLES (both renderers already do this; keep it).
+  (2) `_assign_body_tracks`: person silhouettes match on box + outline
+  overlap at the predicted position, with a torso-colour veto (`_look`, a
+  plain attribute set at scan time, never in the report). Doubt SPLITS a
+  track: a mixed card would uncover two people with one Keep. Other dense
+  categories keep the old box-distance association.
+  (3) `person_cards`: links tracks across absences <= 2.5 s
+  (`Detection.card`) and sorts cards (`Detection.group`: "", "small",
+  "unsure"). Runs BEFORE smoothing, applied after; tracks are never
+  merged, so every one keeps its own onset walk and grace pads.
+  (4) `_second_look`: doubtful (< 0.5) cards are re-detected in a 1.4x
+  crop, plain and mirrored; not found -> "unsure". It only SORTS, never un-blurs: on COCO
+  photos (scores 0.25-0.5, 135 real / 51 false) it found 98% of the real
+  people again and 51% of the false ones (AUC 0.88; the model's own score
+  0.62) — 2% of real people fail it.
+  card/group are additive report fields; old reports show per-track cards.
+  Review shows each group as one folded `<details class="grpbox">`.
+  Measured on six 45-frame MOT17 clips: see the release notes of v1.0.102;
+  clips 11/04 were used for tuning, 09/13/10/02 were not.
 - `detect_phi` — text-category detection over OCR line dicts. Word-loop
   order matters: card (Luhn-gated) before apikey before SSN. The `mrn`
   ID-number category is BRING-YOUR-OWN-REGEX: `--mrn-regex` defaults to
@@ -1175,7 +1206,7 @@ python -c "import ast; ast.parse(open('openscrub.py').read())"   # each edited .
 #   PAGE now holds TWO <script> blocks (editor + app) sharing one global
 #   scope — join them so duplicate top-level declarations are caught too:
 #   python -c "import openscrub_web as w, re; open('/tmp/p.js','w').write('\n'.join(re.findall(r'<script>(.*?)</script>', w.PAGE, re.S)))" && node --check /tmp/p.js
-python -m pytest -q          # 240 tests (test_openscrub.py + tests/), all green
+python -m pytest -q          # 255 tests (test_openscrub.py + tests/), all green
 python -m build          # FULL build (sdist->wheel), NEVER just `-w`:
                          # the wheel is built FROM the sdist in CI, so any
                          # file the wheel force-includes must be in the

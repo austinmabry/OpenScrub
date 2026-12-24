@@ -1165,6 +1165,8 @@ def job_detections(jid):
                       "enabled": d.get("enabled", True),
                       "track": d.get("track", -1),
                       "person": d.get("person", -1),
+                      "card": d.get("card", -1),
+                      "group": d.get("group") or "",
                       "confidence": d.get("confidence", 0),
                       "zone_dropped": bool(d.get("zone_dropped"))})
     return jsonify({"detections": items,
@@ -1806,6 +1808,13 @@ progress{width:100%;height:12px;accent-color:var(--acc)}
 #appzone .blurbtn.keep{background:#16a34a}
 .marq{position:absolute;border:1.5px dashed #60a5fa;
  background:rgba(96,165,250,.12);z-index:50;pointer-events:none}
+.grpbox{margin:10px 0;border:1px solid #334155;border-radius:9px;padding:8px 12px}
+.grpbox summary{cursor:pointer}
+.grpbox summary b::before{content:"▸";display:inline-block;width:1.1em}
+.grpbox[open] summary b::before{content:"▾"}
+.grphint{font-size:12px;color:#94a3b8}
+.grpok{font-size:12px;color:#fca5a5}
+.grpwarn{font-size:12px;color:#fbbf24;font-weight:600}
 .selmenu{position:absolute;z-index:60;background:#0f172a;border-radius:10px;
  border:1px solid #334155;box-shadow:0 8px 28px rgba(0,0,0,.5);
  padding:7px 10px;display:flex;gap:8px;align-items:center;font-size:12.5px;
@@ -2925,7 +2934,8 @@ async function loadReview(){
   for(const x of rawItems){
    // identity first: one card per PERSON (all their tracks); then per
    // track; ungrouped detections stand alone
-   const key=x.person>=0?("p"+x.person):(x.track>=0?("t"+x.track):null);
+   const key=x.person>=0?("p"+x.person):(x.card>=0?("c"+x.card):
+             (x.track>=0?("t"+x.track):null));
    if(key){(byGroup[key]=byGroup[key]||[]).push(x);}
    else{TRKMEM[x.i]=[x.i];items.push(x);}
   }
@@ -2943,21 +2953,34 @@ async function loadReview(){
   }
   // person cards first, then everything else chronologically
   items.sort((a,b)=>((b.personcard?1:0)-(a.personcard?1:0))||a.t_start-b.t_start);
-  html+=`<h3 style="margin:10px 0 6px">${CATDN[cat]||cat} <span class="badge">${items.length}</span>
+  // small/doubtful figures share one folded group each: still blurred,
+  // still individually editable, but not dozens of separate decisions
+  const own=items.filter(x=>!x.group);
+  html+=`<h3 style="margin:10px 0 6px">${CATDN[cat]||cat} <span class="badge">${own.length}</span>
   <button class="sec" style="padding:3px 8px;font-size:12px"
    onclick="setAll('${cat}',true)">all on</button>
   <button class="sec" style="padding:3px 8px;font-size:12px"
    onclick="setAll('${cat}',false)">all off</button></h3><div class="grid3">`;
-  for(const x of items){
-   html+=`<div class="det ${EN[x.i]?'':'off'}" id="det${x.i}" data-cat="${cat}">
-    <img src="api/jobs/${CUR}/thumb/${x.i}"
+  const cardHtml=x=>`<div class="det ${EN[x.i]?'':'off'}" id="det${x.i}" data-cat="${cat}" data-grp="${x.group||""}">
+    <img src="api/jobs/${CUR}/thumb/${x.i}" loading="lazy"
      style="cursor:zoom-in" onclick="zoomDet(${x.i})"
      onerror="thumbRetry(this)">
     <div>${x.personcard?`<b>Person ${x.person+1}</b> — one decision for ALL their appearances`:`"${x.text}"`}${x.frames?` <span class="badge">×${x.frames} frames</span>`:""}${x.confidence?` <span class="badge" title="detector confidence — low values on a non-face thumbnail usually mean a false detection">${Math.round(x.confidence*100)}%</span>`:""} <br>${x.t_start.toFixed(1)}–${x.t_end.toFixed(1)}s</div>
     <button class="blurbtn ${EN[x.i]?"blur":"keep"}" id="bb${x.i}"
      onclick="toggleDet(${x.i})">${EN[x.i]?"Blur":"Keep"}</button>
-   </div>`}
-  html+=`</div>`}
+   </div>`;
+  html+=own.map(cardHtml).join("")+`</div>`;
+  for(const g of Object.keys(GRPS)){
+   const mem=items.filter(x=>x.group===g);
+   if(!mem.length)continue;
+   html+=`<details class="grpbox">
+    <summary><b>${GRPS[g][0]}</b> <span class="badge">${mem.length}</span>
+     <span id="grpst-${g}"></span><br><span class="grphint">${GRPS[g][1]}</span></summary>
+    <div class="row" style="margin:8px 0 4px">
+     <button class="sec" onclick="setGrp('${g}',true)">blur all of these</button>
+     <button class="sec" onclick="setGrp('${g}',false)">keep all visible</button></div>
+    <div class="grid3">${mem.map(cardHtml).join("")}</div></details>`;
+  }}
  html+=`</div>
  <div class="row" style="margin-top:12px">
  <button onclick="saveAndRender()">Save edits &amp; render</button>
@@ -2966,7 +2989,23 @@ async function loadReview(){
   add-region tool</span></div></div>`;
  const old=document.getElementById("review"); if(old)old.remove();
  detail.insertAdjacentHTML("beforeend",html);
+ grpState();
  initMarquee();
+}
+const GRPS={small:["Small, distant or brief figures",
+  "People who are tiny, far away or only seen for a moment. Open to check them one by one."],
+ unsure:["Probably not people",
+  "A zoomed-in second look found no person here. Open and check before keeping them visible."]};
+function setGrp(g,on){document.querySelectorAll(`.det[data-grp=${g}]`)
+ .forEach(el=>applyDet(+el.id.slice(3),on));}
+function grpState(){
+ for(const g of Object.keys(GRPS)){
+  const st=document.getElementById("grpst-"+g); if(!st)continue;
+  const m=[...document.querySelectorAll(`.det[data-grp=${g}]`)],
+        off=m.filter(e=>!EN[+e.id.slice(3)]).length;
+  st.textContent=off?`${off} of ${m.length} will stay visible`:"all blurred";
+  st.className=off?"grpwarn":"grpok";
+ }
 }
 
 let TRKMEM={};
@@ -2976,6 +3015,7 @@ function applyDet(i,blur){
  if(b){b.className="blurbtn "+(blur?"blur":"keep");
        b.textContent=blur?"Blur":"Keep";}
  if(t)t.classList.toggle("off",!blur);
+ if(t&&t.dataset.grp)grpState();
  if(document.getElementById("beCv")){beFilter();beDraw();}   // live sync
 }
 function toggleDet(i){applyDet(i,!EN[i]);}

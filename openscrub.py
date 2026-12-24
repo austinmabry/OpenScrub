@@ -965,6 +965,12 @@ class Detection:
                                # model, points NORMALIZED to cbox (0..1) —
                                # render blurs ONLY inside them (person
                                # category); empty = plain box redaction
+    card: int = -1             # person tracks that are one body seen again
+                               # after a short absence share a review card
+    group: str = ""            # review-only sorting of person cards:
+                               # "small" (tiny, distant, brief) or "unsure"
+                               # (a zoomed second look saw no person).
+                               # NEVER changes what gets blurred
 
 
 class PhiMemory:
@@ -1648,8 +1654,12 @@ def assign_dense_tracks(dets, max_gap=0.6, reach=1.6):
       0.5x instead (still generous across detector-flicker gaps —
       smooth_dense_tracks bridges those explicitly)."""
     tracks = []          # [id, category, last_t, last_box]
-    next_id = 0
-    for d in sorted((x for x in dets if getattr(x, "dense", False)),
+    bodies = [x for x in dets if getattr(x, "dense", False)
+              and x.category == "person" and x.poly]
+    next_id = _assign_body_tracks(bodies, max_gap)
+    done = {id(x) for x in bodies}
+    for d in sorted((x for x in dets if getattr(x, "dense", False)
+                     and id(x) not in done),
                     key=lambda x: x.t_start):
         bx = d.cbox
         cx0 = (bx[0] + bx[2]) / 2
@@ -1677,6 +1687,235 @@ def assign_dense_tracks(dets, max_gap=0.6, reach=1.6):
             tr[2], tr[3] = d.t_start, bx
             d.track = tr[0]
     return next_id
+
+
+BODY_SAME = 0.55         # clothing-histogram correlation below which two
+#                          sightings are different people (same scale as the
+#                          tracked-object veto)
+
+
+def _shape_mask(box, polys, s, dx=0.0, dy=0.0):
+    """Silhouette (or the whole box without one) rasterized at 1/s scale in
+    its own small window -> (mask, x, y). Contours are filled one at a time:
+    a single fillPoly call over overlapping contours leaves HOLES."""
+    x1, y1, x2, y2 = (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
+    ox, oy = int(np.floor(x1 / s)), int(np.floor(y1 / s))
+    m = np.zeros((max(1, int(np.ceil(y2 / s)) - oy + 1),
+                  max(1, int(np.ceil(x2 / s)) - ox + 1)), np.uint8)
+    bw, bh = x2 - x1, y2 - y1
+    for p in polys or ():
+        if len(p) >= 3:
+            a = np.asarray(p, np.float64) * (bw, bh) + (x1, y1)
+            cv2.fillPoly(m, [np.round(a / s - (ox, oy)).astype(np.int32)], 1)
+    if not m.any():
+        m[:] = 1
+    return m, ox, oy
+
+
+def _mask_and(a, b, rect=None):
+    """(shared, a, b) pixel counts of two _shape_mask results, optionally
+    looking only inside rect (same 1/s units)."""
+    (ma, ax, ay), (mb, bx, by) = a, b
+    if rect is not None:
+        def cut(m, ox, oy):
+            x1, y1 = max(ox, rect[0]), max(oy, rect[1])
+            x2 = min(ox + m.shape[1], rect[2])
+            y2 = min(oy + m.shape[0], rect[3])
+            if x2 <= x1 or y2 <= y1:
+                return np.zeros((1, 1), np.uint8), x1, y1
+            return m[y1 - oy:y2 - oy, x1 - ox:x2 - ox], x1, y1
+        ma, ax, ay = cut(ma, ax, ay)
+        mb, bx, by = cut(mb, bx, by)
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2 = min(ax + ma.shape[1], bx + mb.shape[1])
+    y2 = min(ay + ma.shape[0], by + mb.shape[0])
+    inter = 0
+    if x2 > x1 and y2 > y1:
+        inter = int(cv2.countNonZero(ma[y1 - ay:y2 - ay, x1 - ax:x2 - ax]
+                                     & mb[y1 - by:y2 - by, x1 - bx:x2 - bx]))
+    return inter, int(cv2.countNonZero(ma)), int(cv2.countNonZero(mb))
+
+
+def _hist_like(a, b):
+    """Clothing similarity of two _crop_hist results; None when unknown."""
+    if a is None or b is None:
+        return None
+    return float(cv2.compareHist(np.asarray(a, np.float32),
+                                 np.asarray(b, np.float32),
+                                 cv2.HISTCMP_CORREL))
+
+
+def _assign_body_tracks(dets, max_gap=0.6):
+    """Track ids for person silhouettes. Box distance alone mixed people who
+    overlap or walk side by side into one review card (one Keep would then
+    uncover both), so a sample must continue a track in OUTLINE at the
+    track's predicted position, and its clothing (`_look`, taken from the
+    frame at scan time) may not contradict it. Doubt starts a new track:
+    a split card is a nuisance, a mixed one exposes somebody.
+    Returns the number of tracks."""
+    if not dets:
+        return 0
+    s = max(1.0, max(max(d.cbox[2] - d.cbox[0], d.cbox[3] - d.cbox[1])
+                     for d in dets) / 270.0)
+    by_t = {}
+    for d in dets:
+        by_t.setdefault(d.t_start, []).append(d)
+    n, live = 0, []
+    for t in sorted(by_t):
+        live = [k for k in live if t - k["t"] <= max_gap]
+        now = by_t[t]
+        shapes = [_shape_mask(d.cbox, d.poly, s) for d in now]
+        pairs = []
+        for a, k in enumerate(live):
+            dt = t - k["t"]
+            mx, my = k["v"][0] * dt, k["v"][1] * dt
+            p = (k["b"][0] + mx, k["b"][1] + my, k["b"][2] + mx,
+                 k["b"][3] + my)
+            shifted = None
+            for b, d in enumerate(now):
+                c = d.cbox
+                hgt = max(1, c[3] - c[1])
+                iou = _iou(p, c)
+                if iou > 0.05:
+                    if shifted is None:
+                        shifted = _shape_mask(k["b"], k["poly"], s, mx, my)
+                    i, ma, mb = _mask_and(shifted, shapes[b])
+                    score = 0.5 * iou + 0.5 * i / max(1, ma + mb - i)
+                else:
+                    sz = max(c[2] - c[0], hgt, 1)
+                    pz = max(p[2] - p[0], p[3] - p[1], 1)
+                    dist = (((p[0] + p[2] - c[0] - c[2]) / 2) ** 2
+                            + ((p[1] + p[3] - c[1] - c[3]) / 2) ** 2) ** 0.5
+                    if dist > 0.5 * max(sz, pz) or not 0.5 <= sz / pz <= 2:
+                        continue
+                    score = 0.01
+                like = _hist_like(k["look"], getattr(d, "_look", None))
+                if like is not None and like < BODY_SAME:
+                    continue
+                # weak overlap needs matching clothes; figures too small to
+                # show any get the benefit of the doubt
+                if score < 0.3 and (like < 0.7 if like is not None
+                                    else hgt >= LOOK_MIN_H):
+                    continue
+                pairs.append((score + (0.3 * like if like is not None
+                                       else 0.1), a, b))
+        used_a, used_b = set(), set()
+        for _, a, b in sorted(pairs, reverse=True):
+            if a in used_a or b in used_b:
+                continue
+            used_a.add(a)
+            used_b.add(b)
+            k, d = live[a], now[b]
+            c, dt = d.cbox, max(1e-6, t - k["t"])
+            for q in (0, 1):
+                step = (c[q] + c[q + 2] - k["b"][q] - k["b"][q + 2]) / 2 / dt
+                k["v"][q] = 0.7 * k["v"][q] + 0.3 * step
+            k["t"], k["b"], k["poly"] = t, c, d.poly
+            look = getattr(d, "_look", None)
+            if look is not None:
+                look = np.asarray(look, np.float32)
+                k["look"] = (look if k["look"] is None
+                             else 0.8 * k["look"] + 0.2 * look)
+            d.track = k["id"]
+        for b, d in enumerate(now):
+            if b in used_b:
+                continue
+            look = getattr(d, "_look", None)
+            live.append({"id": n, "t": t, "b": d.cbox, "poly": d.poly,
+                         "v": [0.0, 0.0],
+                         "look": (None if look is None
+                                  else np.asarray(look, np.float32))})
+            d.track = n
+            n += 1
+    return n
+
+
+LOOK_MIN_H = 48          # px: shorter figures show too little clothing
+
+
+def person_cards(dets, frame_wh, second_look=None, max_away=2.5):
+    """Sort person tracks into review cards. NOTHING here changes what is
+    blurred: it only decides how many decisions the reviewer is asked for.
+
+    1. Tracks that never coexist, continue at the predicted place and wear
+       matching clothes are one body seen again -> same `card`.
+    2. A card of its own needs a figure that is big enough to look at, was
+       seen for more than a moment and was clearly recognized at least once.
+       Everything else goes into one of two shared groups (`group`):
+       "small", or "unsure" when `second_look(det)` — a zoomed re-check —
+       finds no person there.
+    Must run on the detector's own samples, before smoothing adds more.
+    Returns ({track: (card, group)}, {"cards", "small", "unsure"})."""
+    tr = {}
+    for d in dets:
+        if d.dense and d.category == "person" and d.track >= 0:
+            tr.setdefault(d.track, []).append(d)
+    info = {}
+    for tid, ds in tr.items():
+        ds.sort(key=lambda d: d.t_start)
+        looks = [np.asarray(d._look, np.float32) for d in ds
+                 if getattr(d, "_look", None) is not None]
+        a, b = ds[-min(7, len(ds))], ds[-1]
+        dt = b.t_start - a.t_start
+        v = ([(b.cbox[q] + b.cbox[q + 2] - a.cbox[q] - a.cbox[q + 2]) / 2 / dt
+              for q in (0, 1)] if len(ds) >= 4 and dt > 0 else [0.0, 0.0])
+        info[tid] = {"v": v, "first": ds[0], "last": b,
+                     "in": np.mean(looks[:5], 0) if looks else None,
+                     "out": np.mean(looks[-5:], 0) if looks else None}
+    order = sorted(tr, key=lambda k: info[k]["first"].t_start)
+    links, lo = [], 0
+    for x in order:
+        A = info[x]
+        end, box = A["last"].t_start, A["last"].cbox
+        for y in order:
+            B = info[y]["first"]
+            gap = B.t_start - end
+            if gap <= 0:
+                continue
+            if gap > max_away:
+                break
+            k = min(gap, 0.5)
+            p = [box[q] + A["v"][q % 2] * k for q in range(4)]
+            c = B.cbox
+            r = (p[3] - p[1]) / max(1.0, c[3] - c[1])
+            iou = max(_iou(p, c), _iou(box, c))
+            if iou < 0.3 or not 0.5 <= r <= 2:
+                continue
+            like = _hist_like(A["out"], info[y]["in"])
+            if (like < BODY_SAME if like is not None
+                    else c[3] - c[1] >= LOOK_MIN_H):
+                continue
+            links.append((iou + (like or 0.0) - 0.06 * gap, x, y))
+    card = {k: k for k in tr}
+    members = {k: [k] for k in tr}
+    times = {k: {d.t_start for d in ds} for k, ds in tr.items()}
+    for _, x, y in sorted(links, reverse=True):
+        a, b = card[x], card[y]
+        if a == b or times[a] & times[b]:
+            continue             # both on screen at once: two people
+        times[a] |= times.pop(b)
+        for k in members[b]:
+            card[k] = a
+        members[a] += members.pop(b)
+
+    hmin = 0.06 * min(frame_wh)
+    out, count = {}, {"cards": 0, "small": 0, "unsure": 0}
+    for cid, ks in members.items():
+        ds = sorted((d for k in ks for d in tr[k]), key=lambda d: d.t_start)
+        best = max(ds, key=lambda d: d.confidence)
+        hgt = float(np.median([d.cbox[3] - d.cbox[1] for d in ds]))
+        lived = ds[-1].t_start - ds[0].t_start
+        group = ""
+        if hgt < hmin or lived < 0.12 or len(ds) < 2:
+            group = "small"
+        elif best.confidence < 0.5:
+            seen = second_look(best) if second_look is not None else None
+            group = ("unsure" if seen is False
+                     else "" if seen and lived >= 0.5 else "small")
+        count[group or "cards"] += 1
+        for k in ks:
+            out[k] = (cid, group)
+    return out, count
 
 
 def smooth_dense_tracks(dets, fps, video, cum=None, win_start=0.0, cb=None):
@@ -2092,7 +2331,135 @@ def _grab_frame(cap, t, fps):
     return None
 
 
-def _maybe_tiled(find_fn, frame, input_size, mode):
+def _second_look(det, video, fps, cb=None):
+    """-> look(d): True / False / None (couldn't tell). Zooms in on a
+    doubtful person detection and asks the same model again, normal and
+    mirrored: at another size and position a real person is found again, a
+    lamp or a shelf that happened to fit usually isn't. The first
+    confidence can't tell the two apart (see CLAUDE.md)."""
+    cap = {"c": None}
+
+    def look(d):
+        if cb is not None and cb.cancelled():
+            raise PipelineCancelled()
+        if cap["c"] is None:
+            cap["c"] = cv2.VideoCapture(video)
+        frame = _grab_frame(cap["c"], d.t_start, fps)
+        if frame is None:
+            return None
+        h, w = frame.shape[:2]
+        b = (d.cbox[0] + d.aoff[0], d.cbox[1] + d.aoff[1],
+             d.cbox[2] + d.aoff[0], d.cbox[3] + d.aoff[1])
+        half = 0.7 * max(b[2] - b[0], b[3] - b[1], 24)
+        mx, my = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        x1, y1 = int(max(0, mx - half)), int(max(0, my - half))
+        x2, y2 = int(min(w, mx + half)), int(min(h, my + half))
+        crop = frame[y1:y2, x1:x2]
+        if crop.shape[0] < 8 or crop.shape[1] < 8:
+            return None
+        keep = det.thresh
+        det.thresh = LOOK_AGAIN
+        try:
+            for flip in (False, True):
+                view = crop[:, ::-1].copy() if flip else crop
+                for r in det.find(view):
+                    rx1, rx2 = ((view.shape[1] - r[2], view.shape[1] - r[0])
+                                if flip else (r[0], r[2]))
+                    if _iou((rx1 + x1, r[1] + y1, rx2 + x1, r[3] + y1),
+                            b) >= 0.35:
+                        return True
+        finally:
+            det.thresh = keep
+        return False
+    return look
+
+
+LOOK_AGAIN = 0.15        # score that counts as "found again" when zoomed in
+
+
+def _weld_views(rows, views, frame_wh, agree=0.4, inside=0.6):
+    """One row per BODY from detections made in several overlapping views
+    (the full frame and its tiles). A body cut by a tile edge comes back as
+    a top half and a bottom half, which box-IoU suppression can't match, so
+    each half used to become its own review card.
+
+    Two rows from different views are the same body when their outlines
+    AGREE over the area both views could see, or when one outline lies
+    mostly inside the other. Two rows the model separated within ONE view
+    are different bodies and never end up together, not even through a
+    third row. The result carries every member's outline, so exactly the
+    same pixels are covered — welding can't uncover anything."""
+    n = len(rows)
+    if n < 2:
+        return rows
+    s = max(1.0, max(frame_wh) / 480.0)
+    order = sorted(range(n), key=lambda i: -float(rows[i][4]))
+    shape = [_shape_mask(r[:4], r[5], s) for r in rows]
+    pairs, apart = [], set()
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = rows[i], rows[j]
+            same = views[i] == views[j]
+            ov = 0
+            if min(a[2], b[2]) > max(a[0], b[0]) \
+                    and min(a[3], b[3]) > max(a[1], b[1]):
+                ov, na, nb = _mask_and(shape[i], shape[j])
+            if not ov:
+                if same:
+                    apart.add((i, j))
+                continue
+            part = ov / max(1, min(na, nb))
+            if same:
+                if part >= inside:
+                    pairs.append((part, i, j))
+                else:
+                    apart.add((i, j))
+                continue
+            u, v = views[i], views[j]
+            rect = (int(max(u[0], v[0]) / s), int(max(u[1], v[1]) / s),
+                    int(np.ceil(min(u[2], v[2]) / s)),
+                    int(np.ceil(min(u[3], v[3]) / s)))
+            k, ka, kb = _mask_and(shape[i], shape[j], rect)
+            match = k / max(1, ka + kb - k)
+            if min(ka, kb) < 0.08 * min(na, nb):
+                match = 0.0      # barely reaches the shared area: no proof
+            if match >= agree or part >= inside:
+                pairs.append((max(match, part), i, j))
+    body = {i: [i] for i in range(n)}
+    for _, i, j in sorted(pairs, reverse=True):
+        a, b = body[i], body[j]
+        if a is b or any((min(p, q), max(p, q)) in apart
+                         for p in a for q in b):
+            continue
+        a += b
+        for k in b:
+            body[k] = a
+    out, seen = [], set()
+    for i in order:
+        g = body[i]
+        if id(g) in seen:
+            continue
+        seen.add(id(g))
+        lead = rows[i]           # highest score: its confidence and class
+        if len(g) == 1:
+            out.append(lead)
+            continue
+        x1, y1 = min(rows[k][0] for k in g), min(rows[k][1] for k in g)
+        x2, y2 = max(rows[k][2] for k in g), max(rows[k][3] for k in g)
+        bw, bh = max(1e-6, x2 - x1), max(1e-6, y2 - y1)
+        polys = []
+        for k in g:
+            r = rows[k]
+            rw, rh = r[2] - r[0], r[3] - r[1]
+            for p in r[5] or (((0, 0), (1, 0), (1, 1), (0, 1)),):
+                polys.append(tuple(
+                    (round((px * rw + r[0] - x1) / bw, 5),
+                     round((py * rh + r[1] - y1) / bh, 5)) for px, py in p))
+        out.append((x1, y1, x2, y2, lead[4], tuple(polys)) + tuple(lead[6:]))
+    return out
+
+
+def _maybe_tiled(find_fn, frame, input_size, mode, weld=False):
     """SAHI-style slicing for small objects. A 640-input model squeezes
     a 4K frame down 6x, so a 40px face/plate becomes a 7px smudge it
     cannot see. When the frame's long side is >=2.6x the model input
@@ -2101,11 +2468,16 @@ def _maybe_tiled(find_fn, frame, input_size, mode):
     boxes back, and NMS-merge preserving row tails (poly/cls — polys
     are box-normalized so they survive the offset untouched). The
     full-frame pass always runs first: tiling can only ADD detections,
-    never lose one."""
+    never lose one. weld=True (person, screens) joins the views of one body
+    by outline instead of suppressing boxes; without outlines it changes
+    nothing."""
     h, w = frame.shape[:2]
     ratio = max(w, h) / max(1, input_size)
     rows = [tuple(r) for r in find_fn(frame)]
+    views = [(0, 0, w, h)] * len(rows)
     if mode == "off" or (mode == "auto" and ratio < 2.6) or ratio < 1.2:
+        if weld and any(len(r) > 5 and r[5] for r in rows):
+            return _weld_views(rows, views, (w, h))
         return rows
     n = 3 if ratio >= 5.2 else 2
     th, tw = h // n, w // n
@@ -2118,6 +2490,9 @@ def _maybe_tiled(find_fn, frame, input_size, mode):
             for r in find_fn(frame[y1:y2, x1:x2]):
                 rows.append((r[0] + x1, r[1] + y1,
                              r[2] + x1, r[3] + y1) + tuple(r[4:]))
+                views.append((x1, y1, x2, y2))
+    if weld and any(len(r) > 5 and r[5] for r in rows):
+        return _weld_views(rows, views, (w, h))
     rows.sort(key=lambda r: -float(r[4]))
     keep = []
     for r in rows:
@@ -7176,7 +7551,8 @@ def load_report(path):
             dense=bool(r.get("dense", False)),
             track=int(r.get("track", -1)),
             person=int(r.get("person", -1)),
-            poly=tuple(r.get("poly") or ())))
+            poly=tuple(r.get("poly") or ()),
+            card=int(r.get("card", -1)), group=str(r.get("group") or "")))
     return dets, state, prov
 
 
@@ -8552,7 +8928,7 @@ def run_scan(args, cb=None):
             _bzr = _bsc.get("person")
             person_rows = (_maybe_tiled(
                 lambda fr_: personer.find(fr_, detect_scale),
-                frame, personer.tile_input, tile_mode)
+                frame, personer.tile_input, tile_mode, weld=True)
                 if "person" in _bsc else [])
             for det_row in person_rows:
                 bx1, by1, bx2, by2, bconf = det_row[:5]
@@ -8568,6 +8944,12 @@ def run_scan(args, cb=None):
                      int(bx2 - cx), int(by2 - cy)),
                     "person", "person", round(bconf, 3), (cx, cy),
                     dense=True, poly=bpoly))
+                if bpoly and by2 - by1 >= LOOK_MIN_H:
+                    # clothing colours, for tracking only (plain attribute:
+                    # never written to the report)
+                    look = _crop_hist(frame, (bx1, by1, bx2, by2), bpoly)
+                    if look is not None:
+                        raw[-1]._look = look.astype(np.float16)
                 dense_now.append((bx1, by1, bx2, by2))
         # per-frame QR/barcode detection: the code region is blurred, the
         # payload is never decoded. Built into OpenCV — always available.
@@ -8602,7 +8984,7 @@ def run_scan(args, cb=None):
             for det_row in (
                     _maybe_tiled(
                         lambda fr_: personer.find_classes(fr_, detect_scale),
-                        frame, personer.tile_input, tile_mode)
+                        frame, personer.tile_input, tile_mode, weld=True)
                     if "screen" in _ssc else []):
                 sx1, sy1, sx2, sy2, sconf = det_row[:5]
                 spoly = det_row[5] if len(det_row) > 5 else ()
@@ -8659,7 +9041,7 @@ def run_scan(args, cb=None):
                 if person_rows is None:
                     person_rows = _maybe_tiled(
                         lambda fr_: personer.find(fr_, detect_scale),
-                        frame, personer.tile_input, tile_mode)
+                        frame, personer.tile_input, tile_mode, weld=True)
                 hhold = 0.3 * max(1, dense_stride) / fps
                 for row in person_rows:
                     hb = _head_box(row)
@@ -9145,6 +9527,18 @@ def run_scan(args, cb=None):
         cb.log(f"      dense tracking: {sum(1 for d in detections if d.dense)}"
                f" per-frame samples grouped into {n_tracks} track(s) "
                "for review")
+        body_cards, n_cards = {}, {}
+        if personer is not None and any(d.category == "person" and d.poly
+                                        for d in detections):
+            try:
+                body_cards, n_cards = person_cards(
+                    detections, (vw, vh),
+                    _second_look(personer, args.video, fps, cb))
+            except PipelineCancelled:
+                raise
+            except Exception as e:
+                cb.log(f"      person cards: could not be sorted ({e}) — "
+                       "review shows one card per track instead")
         cb.log(f"      dense continuity: smoothing {n_tracks} track(s) — "
                "interpolating flicker gaps and walking each onset back "
                "through the video (the slow part of a dense scan)…")
@@ -9155,6 +9549,15 @@ def run_scan(args, cb=None):
             cb.log(f"      dense continuity: {n_gaps} flicker gap(s) "
                    f"interpolated; onsets walked back {lead_s:.2f}s total "
                    f"({n_lead} pre-detection sample(s) matched in the file)")
+        for d in detections:
+            if d.category == "person" and d.track in body_cards:
+                d.card, d.group = body_cards[d.track]
+        if body_cards:
+            cb.log("      person cards: %d to review one by one, %d small, "
+                   "distant or brief and %d doubtful one(s) grouped — all "
+                   "of them are blurred unless you change that in review"
+                   % (n_cards["cards"], n_cards["small"],
+                      n_cards["unsure"]))
         try:
             n_emb, n_people = group_persons(detections, args.video, cb)
             if n_people:
