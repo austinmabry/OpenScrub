@@ -281,6 +281,9 @@ Key classes/functions (locate with grep, line numbers drift):
   (3) "anytext" had the same 960 px shrink and now goes through
   `_maybe_tiled` (honours --tile). PaddleBackend searches at up to 4000 px,
   so (1) doesn't apply to the CUDA image; (3) does.
+  A/B vs v1.0.100 (CPU, 5 fonts, light/dark): 4K 12 px text 20->109/120,
+  16 px 94->116, 20 px 112->120; long lines 1080p 88->120/120, 4K 8->60/60;
+  false positives 2->4 of 300 lines; OCR of a small-text 4K frame ~2x slower.
 - HELD TAILS (v1.0.100, issue #30 — yuancheng-ux): `trim_held_tails` runs
   right after merge_detections and ends a text span's `hold` at a
   CONFIRMED screen change, so the mask doesn't sit on new content. Needs

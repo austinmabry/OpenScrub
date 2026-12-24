@@ -71,7 +71,24 @@ people's faces and publish the frames.
 
 ## Measured: text PII
 
-### Latest: v1.0.96 (re-measured 2026-11-16)
+### Latest: v1.0.101 (ONNX engine re-measured 2026-12-24)
+
+v1.0.101 moves the ONNX engine from PP-OCRv5 mobile to PP-OCRv6 small, so
+that row was measured again: CPU only (4-core cloud container, no GPU;
+Python 3.13.18, OpenCV 5.1.0, onnxruntime 1.29.0), same corpus v2,
+5 frames per planted value, engine defaults only. Tesseract was not
+re-run; its latest figures are in the v1.0.96 table below.
+
+| OCR engine | PII recall | Frame leak rate | Benign preserved |
+|---|---|---|---|
+| ONNX PP-OCRv6 small (the default on CPU/Intel/Windows) | **100.0 %** (64/64) | **0.00 %** (0/320) | 97.7 % (42/43) |
+
+The one benign loss is new for this engine and is the over-blur described
+below for Tesseract: on the 120 kbps copy it reads "Follow-up in" as
+"Follow-up In" and blurs it as a name. The corpus is 1280 px wide, so it
+does not exercise what v1.0.101 fixes for 4K frames and very long lines.
+
+### v1.0.96 (re-measured 2026-11-16)
 
 OpenScrub v1.0.96, CPU only (4-core cloud container, no GPU; Python
 3.11, OpenCV 5.0.0, onnxruntime 1.31.1, Tesseract 5.3.4), corpus v2
