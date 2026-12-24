@@ -44,20 +44,20 @@ MODELS = {
         "2990f0b7cd44d92afa48cd97db6de7be113fc1d9594fddb74e2725c10478e91d",
         "object_tracking_vittrack_2023sep.onnx"),
     "ppdet": (
-        "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/"
+        "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/"
         "resolve/main/inference.onnx",
-        "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
-        "text_detection_ppocrv5_mobile.onnx"),
+        "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
+        "text_detection_ppocrv6_small.onnx"),
     "pprec": (
-        "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/"
+        "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/"
         "resolve/main/inference.onnx",
-        "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
-        "text_recognition_ppocrv5_mobile.onnx"),
+        "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
+        "text_recognition_ppocrv6_small.onnx"),
     "pprec_yml": (
-        "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/"
+        "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/"
         "resolve/main/inference.yml",
-        "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
-        "text_recognition_ppocrv5_mobile.yml"),
+        "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
+        "text_recognition_ppocrv6_small.yml"),
     # the RECOMMENDED plate model (MIT, hash pinned in plate_models.json —
     # this entry is pinned to the registry by the same sync test). Baked in
     # so plate jobs work out of the box (issue #18: a fresh Docker install

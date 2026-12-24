@@ -43,7 +43,7 @@ def _backend(text, gaps, boxes):
         step[be.charmap.index(ch)] = 0.95
         rows += [blank, step]
     be.rec, be._rin = _Rec(np.array(rows)), "x"
-    be._detect = lambda frame: [b + (0.9,) for b in boxes]
+    be._detect = lambda frame, side=960: [b + (0.9,) for b in boxes]
     return be
 
 
@@ -168,9 +168,9 @@ def test_garbled_primary_read_does_not_end_cover_the_alternative_confirms():
 def test_real_model_reads_underscored_identifiers():
     md = openscrub._model_dir()
     if not all(os.path.exists(os.path.join(md, f)) for f in (
-            "text_detection_ppocrv5_mobile.onnx",
-            "text_recognition_ppocrv5_mobile.onnx",
-            "text_recognition_ppocrv5_mobile.yml")):
+            "text_detection_ppocrv6_small.onnx",
+            "text_recognition_ppocrv6_small.onnx",
+            "text_recognition_ppocrv6_small.yml")):
         pytest.skip("PP-OCR models not downloaded")
     ImageFont = pytest.importorskip("PIL.ImageFont")
     from PIL import Image, ImageDraw

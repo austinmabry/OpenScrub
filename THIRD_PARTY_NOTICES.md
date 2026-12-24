@@ -10,7 +10,7 @@ it does not relicense them, and they do not change OpenScrub's license.
 **How these files reach you**
 
 - **Docker images:** every file in the table below is pre-installed in
-  `/root/.openscrub/models` (the CUDA image omits the two PP-OCRv5
+  `/root/.openscrub/models` (the CUDA image omits the two PP-OCRv6
   recognition files). Because the images redistribute these files, their
   license texts and copyright notices are reproduced in full below. In
   the images, this file is at `/src/THIRD_PARTY_NOTICES.md`.
@@ -19,7 +19,7 @@ it does not relicense them, and they do not change OpenScrub's license.
   upstream source URL listed below and verifies its SHA-256 before use.
 
 Licenses and copyright lines were taken from the upstream license files
-and model pages, checked on 2026-11-05.
+and model pages, checked on 2026-11-05 (PP-OCRv6: 2026-12-24).
 
 ## Summary
 
@@ -28,9 +28,9 @@ and model pages, checked on 2026-11-05.
 | `face_detection_yunet_2023mar.onnx` | YuNet face detector | MIT | Copyright (c) 2020 Shiqi Yu |
 | `face_recognition_sface_2021dec.onnx` | SFace face recognition | Apache-2.0 | contributed by Yaoyao Zhong; ONNX conversion by Chengrui Wang |
 | `object_tracking_vittrack_2023sep.onnx` | VitTrack object tracker | Apache-2.0 | contributed by Pengyu Liu (GSoC 2023) |
-| `text_detection_ppocrv5_mobile.onnx` | PP-OCRv5 mobile text detection | Apache-2.0 | PaddlePaddle Authors |
-| `text_recognition_ppocrv5_mobile.onnx` | PP-OCRv5 mobile text recognition | Apache-2.0 | PaddlePaddle Authors |
-| `text_recognition_ppocrv5_mobile.yml` | PP-OCRv5 recognition config + character dictionary | Apache-2.0 | PaddlePaddle Authors |
+| `text_detection_ppocrv6_small.onnx` | PP-OCRv6 small text detection | Apache-2.0 | PaddlePaddle Authors |
+| `text_recognition_ppocrv6_small.onnx` | PP-OCRv6 small text recognition | Apache-2.0 | PaddlePaddle Authors |
+| `text_recognition_ppocrv6_small.yml` | PP-OCRv6 recognition config + character dictionary | Apache-2.0 | PaddlePaddle Authors |
 | `oim-yolov9-t-640.onnx` | YOLOv9-T 640 license-plate detector | MIT | Copyright (c) 2024 ankandrew |
 
 ## Details
@@ -78,21 +78,21 @@ and model pages, checked on 2026-11-05.
   project "Realtime object tracking models"; based on OSTrack
   (<https://github.com/botaoye/OSTrack>).
 
-### PP-OCRv5 mobile text detection and recognition
+### PP-OCRv6 small text detection and recognition
 
 - **Files:**
-  - `text_detection_ppocrv5_mobile.onnx`
-    (SHA-256 `a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d`),
-    from <https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx>
-  - `text_recognition_ppocrv5_mobile.onnx`
-    (SHA-256 `da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092`),
-    from <https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx>
-  - `text_recognition_ppocrv5_mobile.yml`
-    (SHA-256 `5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e`),
-    from <https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml>
+  - `text_detection_ppocrv6_small.onnx`
+    (SHA-256 `d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e`),
+    from <https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx>
+  - `text_recognition_ppocrv6_small.onnx`
+    (SHA-256 `5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634`),
+    from <https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx>
+  - `text_recognition_ppocrv6_small.yml`
+    (SHA-256 `ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1`),
+    from <https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml>
 - **License:** Apache License 2.0 — full text below. Both Hugging Face
-  model cards (<https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx>,
-  <https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx>) declare
+  model cards (<https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx>,
+  <https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx>) declare
   `license: apache-2.0`; the model repositories contain no separate
   license file.
 - **Copyright:** Copyright (c) 2016 PaddlePaddle Authors. All Rights
@@ -197,7 +197,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Apache License 2.0 — SFace, VitTrack, PP-OCRv5 models
+### Apache License 2.0 — SFace, VitTrack, PP-OCRv6 models
 
 ```
                                  Apache License

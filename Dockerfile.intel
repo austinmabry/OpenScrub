@@ -1,7 +1,7 @@
 # OpenScrub server image for INTEL GPUs — Quick Sync iGPUs (Gen 9+) and
 # Arc discrete cards. Hardware H.264/HEVC encoding via QSV/VAAPI (fast
 # HDR renders and scan copies) + ONNX inference through the OpenVINO
-# execution provider (plates, person/seg, AND OCR — PP-OCRv5 det+rec via
+# execution provider (plates, person/seg, AND OCR — PP-OCRv6 det+rec via
 # OnnxOcrBackend — all on the iGPU; better-than-Tesseract, GPU OCR).
 #
 #     docker run -d -p 8384:8384 \

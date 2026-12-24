@@ -27,7 +27,7 @@ target is Windows 10 + NVIDIA RTX 3060.
 | `openscrub_update.py` | `openscrub-update` command + web self-update backend: PyPI version check, sha256-verified sdist download, data-preserving folder update (PRESERVE set), TOFU pin carry-forward. Ships in the wheel. |
 | `openscrub_vault.py` | At-rest encryption for the job store: scrypt keystore, chunked AES-256-GCM files (`.osvault`), lock/unlock tree walkers. NO password reset by design. Ships in the wheel. Lock-on-shutdown lives in openscrub_web: a SIGTERM handler (docker stop; locks then os._exit — sys.exit is swallowed by cheroot) + an atexit hook (Ctrl+C; uses the import-time `_HERE` constant because `__file__` is gone during interpreter teardown — both failure modes were real and verified). Encryption must finish inside the container stop grace period (`docker stop -t 120`). |
 | `test_openscrub.py` | Main pytest suite (136 tests). Must stay green. |
-| `tests/` | Focused pytest files, mostly contributed by Tuomas Aho: `test_hdr_decoder_cleanup.py` (3 — real FFmpeg on a synthetic 64x64 10-bit PQ clip, skips without ffmpeg/libx265), `test_scan_options.py` (40 — /api/jobs intake), `test_nano_crypto.py` (3 — PR #28 by dhyabi2: Nano checksum, synthetic addresses from an independent spec encoder cross-checked against the network's burn account), `test_ocr_readings_and_holds.py` (14 — issues #29/#30), `test_export_save_as.py` (26 — runs the REAL embedded Save As JS under Node.js 18+, sliced out of APP_JS by marker strings: `function shellHtml(j)`/`async function refresh()`/`let EXPORT_NAMES`/`function exportDownloadStarted` — renaming those breaks the tests; Node must be on PATH). Run the WHOLE suite with `python -m pytest -q` (222 tests) — `pytest test_openscrub.py` alone skips this folder. Shipped in the sdist only, never the wheel. |
+| `tests/` | Focused pytest files, mostly contributed by Tuomas Aho: `test_hdr_decoder_cleanup.py` (3 — real FFmpeg on a synthetic 64x64 10-bit PQ clip, skips without ffmpeg/libx265), `test_scan_options.py` (40 — /api/jobs intake), `test_nano_crypto.py` (3 — PR #28 by dhyabi2: Nano checksum, synthetic addresses from an independent spec encoder cross-checked against the network's burn account), `test_ocr_readings_and_holds.py` (14 — issues #29/#30), `test_ocr_high_resolution.py` (7 — 4K text, long lines, all-text tiling), `test_export_save_as.py` (26 — runs the REAL embedded Save As JS under Node.js 18+, sliced out of APP_JS by marker strings: `function shellHtml(j)`/`async function refresh()`/`let EXPORT_NAMES`/`function exportDownloadStarted` — renaming those breaks the tests; Node must be on PATH). Run the WHOLE suite with `python -m pytest -q` (229 tests) — `pytest test_openscrub.py` alone skips this folder. Shipped in the sdist only, never the wheel. |
 | `deploy/` | App-store submission kit: winget/CasaOS/Runtipi/TrueNAS/Umbrel/Portainer/CapRover/Coolify manifests + a novice-friendly submission guide (deploy/README.md). Platforms with their own reverse proxy get `--http` in the command; direct-port platforms keep default TLS. Bump pinned versions at submission time. |
 | `tools/make_icons.py` | Regenerates every icon/logo asset from `assets/badge_master.png`. |
 | `tools/make_wordmark.py` | Regenerates the typeset Poppins wordmarks (navy + white). |
@@ -268,6 +268,19 @@ Key classes/functions (locate with grep, line numbers drift):
   edge 4->0 of 20, misplaced word boxes 20->0 of 318, 0 false positives,
   OCR time +9%. Not measured on a GPU. Word boxes may now OVERLAP
   slightly — don't assume gaps between neighbours are >= 0.
+- HIGH-RES TEXT + LONG LINES (v1.0.101): three misses on the ONNX
+  engine. (1) `_detect` looks at the frame shrunk to 960 px, so 14 px text
+  on 4K was never found; frames >= 2.6x that get a SECOND, finer line
+  search (`side` = 1920, or half the long side above 4K). It only adds:
+  missed lines join the primary reading, lines it boxed differently become
+  `.alt` readings. (2) `_recognize` squeezed any line wider than ~41x its
+  height into MAX_REC_W=2000 until it was illegible (an email + SSN at the
+  end of a full-width 14 px line on 1080p leaked); longer lines are now cut
+  at the widest ink-free gap (`_cut_points`) and the logits joined, so
+  positions still map linearly; a space is put back at each word gap cut.
+  (3) "anytext" had the same 960 px shrink and now goes through
+  `_maybe_tiled` (honours --tile). PaddleBackend searches at up to 4000 px,
+  so (1) doesn't apply to the CUDA image; (3) does.
 - HELD TAILS (v1.0.100, issue #30 — yuancheng-ux): `trim_held_tails` runs
   right after merge_detections and ends a text span's `hold` at a
   CONFIRMED screen change, so the mask doesn't sit on new content. Needs
@@ -324,8 +337,8 @@ Key classes/functions (locate with grep, line numbers drift):
   not a silent alias of blur.
 - `TextRegionDetector` — "anytext" category ("all text" in the UI,
   NOT in the CLI default list — it blurs EVERY text region, opt-in per
-  job): PP-OCRv5 mobile det, OFFICIAL PaddlePaddle ONNX from HF
-  (Apache-2.0, ~4.8MB), auto-downloaded + sha256-pinned (PPDET_URL/
+  job): PP-OCRv6 small det, OFFICIAL PaddlePaddle ONNX from HF
+  (Apache-2.0, ~10MB; v5 mobile before v1.0.101), auto-downloaded + sha256-pinned (PPDET_URL/
   PPDET_SHA256) like YuNet, prefetched in all three Docker images.
   Finds text REGIONS in the wild (signs, badges, papers, handwriting)
   without reading them — works where OCR can't. `_decode_db` is pure/
@@ -894,19 +907,20 @@ PII (SSN/name/email/…). THREE backends under `OcrBackend`
 (returns `[(text,(x1,y1,x2,y2),conf),…]`):
 - `PaddleBackend` — the `paddleocr` package; GPU only via
   `paddlepaddle-gpu` (CUDA). Installed ONLY in the CUDA image.
-- `OnnxOcrBackend` — PP-OCRv5 **det+rec** as ONNX through `_ort_session`
-  (CUDA→OpenVINO→CPU). SAME PaddleOCR models as PaddleBackend → same
-  accuracy, but NO paddlepaddle dep, so it **GPU-accelerates on Intel
+- `OnnxOcrBackend` — PP-OCRv6 small **det+rec** (v5 mobile before
+  v1.0.101) as ONNX through `_ort_session`
+  (CUDA→OpenVINO→CPU). Same model FAMILY as PaddleBackend (which picks
+  the larger v6 medium), but NO paddlepaddle dep, so it **GPU-accelerates on Intel
   iGPUs/Arc via OpenVINO** (and NVIDIA via CUDA). (The CUDA image leaves
   paddleocr unpinned, so a new build can carry newer models: 3.8.0 picks
   PP-OCRv6.) Det reuses the
   `TextRegionDetector` preprocessing + `_decode_db` (with a TIGHT
   `pad_frac=0.12` — rec wants the line, not a blur margin); rec resizes
   the crop to H=48, normalizes BGR to [-1,1], and greedy-CTC-decodes
-  (`_ctc_greedy_decode`, pure/unit-tested) against the 18385-class vocab
-  (blank@0 + 18383 dict chars@1..18383 + space@18384; dict parsed from
+  (`_ctc_greedy_decode`, pure/unit-tested) against the 18710-class vocab
+  (blank@0 + 18708 dict chars@1..18708 + space@18709; dict parsed from
   the pinned `inference.yml`). Output shape is IDENTICAL to
-  PaddleBackend (line detect → per-word split by proportional width), so
+  PaddleBackend (line detect → per-word boxes), so
   `detect_phi` is unchanged downstream. Models `PPREC_URL`/`_SHA256` +
   `PPREC_YML_URL`/`_SHA256`, auto-downloaded + sha256-pinned like YuNet,
   prefetched in the CPU + Intel images.
@@ -917,9 +931,11 @@ PaddleOCR — it's the only build that installs `paddleocr`), else
 Tesseract AND GPU-accelerated on Intel), else Tesseract. Every step
 `_ocr_selftest`s and degrades LOUDLY, so a broken GPU/OpenVINO path
 never crashes a scan — worst case is CPU OCR, ultimately Tesseract.
-NVIDIA keeps `paddlepaddle-gpu` for now (same models; unify onto ONNX
-later once field-proven). Paddle and Onnx are the SAME models — there
-is no accuracy reason to prefer one; the choice is runtime/deps.
+NVIDIA keeps `paddlepaddle-gpu`: it runs the larger v6 medium models,
+which their authors score ~2 points above small. YOLO26-OCR was evaluated
+(2026-12) and NOT adopted: most accurate on clean text, but it needs torch +
+the AGPL ultralytics package (no ONNX export), split API keys at
+underscores (1/30 caught) and took ~17 s/frame on CPU.
 
 Per-frame detection blocks (dense faces, plates) live inside the frame loop
 in `run_scan`, AFTER the frame read and the detection-window check. The zone
@@ -1125,7 +1141,7 @@ python -c "import ast; ast.parse(open('openscrub.py').read())"   # each edited .
 #   PAGE now holds TWO <script> blocks (editor + app) sharing one global
 #   scope — join them so duplicate top-level declarations are caught too:
 #   python -c "import openscrub_web as w, re; open('/tmp/p.js','w').write('\n'.join(re.findall(r'<script>(.*?)</script>', w.PAGE, re.S)))" && node --check /tmp/p.js
-python -m pytest -q          # 222 tests (test_openscrub.py + tests/), all green
+python -m pytest -q          # 229 tests (test_openscrub.py + tests/), all green
 python -m build          # FULL build (sdist->wheel), NEVER just `-w`:
                          # the wheel is built FROM the sdist in CI, so any
                          # file the wheel force-includes must be in the

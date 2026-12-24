@@ -38,7 +38,7 @@ from dataclasses import dataclass, asdict
 import cv2
 import numpy as np
 
-VERSION = "1.0.100"
+VERSION = "1.0.101"
 
 # ----------------------------------------------------------------------------
 # OCR backends
@@ -4765,24 +4765,24 @@ SFACE_URL = ("https://media.githubusercontent.com/media/opencv/opencv_zoo/"
              "face_recognition_sface_2021dec.onnx")
 # sha256 of the authentic files, matching the upstream Git-LFS object ids —
 # every download is verified against these before it is trusted (fail closed)
-PPDET_URL = ("https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/"
+PPDET_URL = ("https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/"
              "resolve/main/inference.onnx")
-PPDET_SHA256 = ("a431985659dc921974177a95adcfbb90"
-                "fd9e51989a5e04d70d0b75f597b6e61d")
-# PP-OCRv5 mobile RECOGNITION model (reads the characters) — the second
-# half of the OnnxOcrBackend OCR engine. Same PaddleOCR models as
-# PaddleBackend, but run through onnxruntime so they GPU-accelerate on
-# the engine's provider ladder (OpenVINO on Intel, CUDA on NVIDIA). The
-# inference.yml carries the CTC character dictionary (18383 entries;
-# the vocab is blank@0 + dict@1..18383 + space@18384). Apache-2.0.
-PPREC_URL = ("https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/"
+PPDET_SHA256 = ("d73e0058b7a8086bbd57f3d10b8bcd4f"
+                "f95363f67e06e2762b5e814fe9c9410e")
+# PP-OCRv6 small RECOGNITION model (reads the characters) — the second
+# half of the OnnxOcrBackend OCR engine. Same model family PaddleBackend
+# runs, but through onnxruntime so it GPU-accelerates on the engine's
+# provider ladder (OpenVINO on Intel, CUDA on NVIDIA). The inference.yml
+# carries the CTC character dictionary (18708 entries; the vocab is
+# blank@0 + dict@1..18708 + space@18709). Apache-2.0.
+PPREC_URL = ("https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/"
              "resolve/main/inference.onnx")
-PPREC_SHA256 = ("da72dc72ca4dc220df0dfde68c1dedc3"
-                "1c58d3e76a25871122e5056227d50092")
-PPREC_YML_URL = ("https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/"
+PPREC_SHA256 = ("5435fd747c9e0efe15a96d0b378d5bd1"
+                "57e9492ed8fd80edf08f30d02fa24634")
+PPREC_YML_URL = ("https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/"
                  "resolve/main/inference.yml")
-PPREC_YML_SHA256 = ("5dfeb2777f6d0db8177d8128a8acfcf6"
-                    "e6276dc4ac73ea3bf0dc06d6a5e85d8e")
+PPREC_YML_SHA256 = ("ab078671bb49f06228eadccd34f1bb50"
+                    "1e157f7a047095ffb943ba81512c77d1")
 YUNET_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
 SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
 
@@ -5633,7 +5633,7 @@ _FULLWIDTH[0x3000] = 0x20          # ideographic space
 
 def _ascii_forms(s):
     """Map full-width/CJK punctuation and digits to their ASCII forms
-    (pure, unit-tested). PP-OCRv5's vocabulary is Chinese-first and it
+    (pure, unit-tested). PP-OCR's vocabulary is Chinese-first and it
     returns '（555）013-8842' for a plain US phone number — no PII regex
     matches that, so a real phone number sailed through untouched. The
     glyphs are visually identical to a reader; only the code points
@@ -5647,7 +5647,7 @@ def _ctc_greedy_decode(logits, charmap, space_thresh=0.01, with_pos=False):
     (index 0), map indices through charmap. `charmap[0]` is the blank.
     Returns (text, mean confidence over the kept, non-blank steps).
 
-    SPACE RECOVERY: PP-OCRv5's space class routinely loses the argmax to
+    SPACE RECOVERY: PP-OCR's space class routinely loses the argmax to
     blank at real word gaps, so a pure argmax decode welds words
     together — "SSN 123-45-6789" came back as "SSN123-45-6789" and
     "4210 Kestrel Hollow Road" as "4210KestrelHollowRoad", which breaks
@@ -5739,26 +5739,26 @@ class TextRegionDetector:
     REGIONS in the wild (street signs, name badges, papers on a desk,
     whiteboards, handwriting) WITHOUT reading them: you don't need to
     know what a badge says to know it should be blurred, and detection
-    works where OCR cannot. PP-OCRv5 mobile det, official PaddlePaddle
-    ONNX export (Apache-2.0), auto-downloaded (~4.8MB) and sha256-pinned
+    works where OCR cannot. PP-OCRv6 small det, official PaddlePaddle
+    ONNX export (Apache-2.0), auto-downloaded (~10MB) and sha256-pinned
     exactly like YuNet — zero setup."""
 
-    def __init__(self, cb=None, thresh=0.3, box_thresh=0.5):
+    def __init__(self, cb=None, thresh=0.2, box_thresh=0.45):
         self.log = (cb.log if cb else print)
         self.thresh, self.box_thresh = float(thresh), float(box_thresh)
         self.sess = None
         self._in = None
         try:
             path = os.path.join(_model_dir(),
-                                "text_detection_ppocrv5_mobile.onnx")
+                                "text_detection_ppocrv6_small.onnx")
             if not os.path.exists(path) or os.path.getsize(path) < 10000:
                 self.log("      downloading text-region model "
-                         "(~4.8 MB, one time)…")
+                         "(~10 MB, one time)…")
                 _fetch_model(PPDET_URL, path, sha256=PPDET_SHA256,
                              log_fn=self.log)
             self.sess = _ort_session(path)
             self._in = self.sess.get_inputs()[0].name
-            self.log("      all-text detector: PP-OCRv5 det loaded "
+            self.log("      all-text detector: PP-OCRv6 det loaded "
                      "(text regions are blurred, never read)")
         except Exception as e:
             self.log("      all-text detector unavailable (%s) — the "
@@ -5787,10 +5787,10 @@ class TextRegionDetector:
 
 
 class OnnxOcrBackend(OcrBackend):
-    """OCR (reads text) using PaddleOCR's PP-OCRv5 models — detection +
+    """OCR (reads text) using PaddleOCR's PP-OCRv6 small models — detection +
     recognition — run through onnxruntime instead of the PaddlePaddle
-    framework. SAME models as PaddleBackend, so the SAME accuracy, but
-    with NO paddlepaddle dependency: inference rides the engine's
+    framework. Same model family as PaddleBackend (which may run a
+    larger size), but with NO paddlepaddle dependency: inference rides the engine's
     execution-provider ladder (`_ort_session`), so it GPU-ACCELERATES on
     OpenVINO (Intel iGPUs / Arc) and CUDA (NVIDIA), CPU otherwise. This
     is the better-than-Tesseract, GPU-accelerated OCR for the Intel and
@@ -5801,19 +5801,19 @@ class OnnxOcrBackend(OcrBackend):
     def __init__(self, device="auto", cb=None):
         self.log = (cb.log if cb else print)
         md = _model_dir()
-        det_path = os.path.join(md, "text_detection_ppocrv5_mobile.onnx")
+        det_path = os.path.join(md, "text_detection_ppocrv6_small.onnx")
         if not os.path.exists(det_path) or os.path.getsize(det_path) < 10000:
             self.log("      downloading OCR detection model "
-                     "(~4.8 MB, one time)…")
+                     "(~10 MB, one time)…")
             _fetch_model(PPDET_URL, det_path, sha256=PPDET_SHA256,
                          log_fn=self.log)
-        rec_path = os.path.join(md, "text_recognition_ppocrv5_mobile.onnx")
+        rec_path = os.path.join(md, "text_recognition_ppocrv6_small.onnx")
         if not os.path.exists(rec_path) or os.path.getsize(rec_path) < 10000:
             self.log("      downloading OCR recognition model "
-                     "(~16 MB, one time)…")
+                     "(~21 MB, one time)…")
             _fetch_model(PPREC_URL, rec_path, sha256=PPREC_SHA256,
                          log_fn=self.log)
-        yml_path = os.path.join(md, "text_recognition_ppocrv5_mobile.yml")
+        yml_path = os.path.join(md, "text_recognition_ppocrv6_small.yml")
         if not os.path.exists(yml_path):
             _fetch_model(PPREC_YML_URL, yml_path, sha256=PPREC_YML_SHA256,
                          log_fn=self.log)
@@ -5830,13 +5830,15 @@ class OnnxOcrBackend(OcrBackend):
             prov = self.det.get_providers()[0]
         except Exception:
             prov = "?"
-        self.log("      OCR engine: PP-OCRv5 via onnxruntime (%s) — "
+        self.log("      OCR engine: PP-OCRv6 via onnxruntime (%s) — "
                  "GPU-accelerated where available" % prov)
 
-    def _detect(self, frame):
+    DET_SIDE = 960          # the text finder's normal long side
+
+    def _detect(self, frame, side=DET_SIDE):
         """DB text-line boxes, tight pad (rec wants the line, not margin)."""
         h, w = frame.shape[:2]
-        s = 960.0 / max(h, w) if max(h, w) > 960 else 1.0
+        s = float(side) / max(h, w) if max(h, w) > side else 1.0
         nh = max(32, int(round(h * s / 32)) * 32)
         nw = max(32, int(round(w * s / 32)) * 32)
         img = cv2.resize(frame, (nw, nh)).astype(np.float32) / 255.0
@@ -5847,7 +5849,7 @@ class OnnxOcrBackend(OcrBackend):
             prob = self.det.run(None, {self._din: blob})[0][0, 0]
         except Exception:
             return []
-        return _decode_db(prob, w, h, nw, nh, 0.3, 0.5, pad_frac=0.12)
+        return _decode_db(prob, w, h, nw, nh, 0.2, 0.45, pad_frac=0.12)
 
     # Word-break thresholds for _ctc_greedy_decode, one reading each. No
     # single value works: measured across fonts, the space probability
@@ -5857,6 +5859,70 @@ class OnnxOcrBackend(OcrBackend):
     # 0.01 is the primary reading; >= 1 keeps only the spaces the model
     # itself chose.
     SPACE_THRESHOLDS = (0.01, 0.1, 1.0)
+
+    # widest recognizer input, at H=48. A longer line is read in pieces:
+    # squeezing it to fit made text illegible, and a 14 px email at the end
+    # of a full-width 1080p line went out unblurred.
+    MAX_REC_W = 2000
+
+    @staticmethod
+    def _cut_points(crop, piece):
+        """Columns that split a long line crop into pieces at most `piece`
+        px wide: [(x, is_word_gap), ...]. Each cut goes through the middle
+        of the widest ink-free gap in the last third of the piece, so it
+        falls between words whenever there is a gap to use."""
+        h, w = crop.shape[:2]
+        ink = np.ptp(crop.reshape(h, w, -1).max(2).astype(np.int16), axis=0)
+        cuts, x = [], 0
+        while w - x > piece:
+            lo, hi = x + int(piece * 0.67), x + piece
+            seg = ink[lo:hi]
+            quiet = seg <= seg.min() + 0.2 * max(1, int(seg.max() - seg.min()))
+            best, start = (0, len(seg) - 1), None
+            for i, q in enumerate(list(quiet) + [False]):
+                if q and start is None:
+                    start = i
+                elif not q and start is not None:
+                    if i - start > best[0]:
+                        best = (i - start, (start + i) // 2)
+                    start = None
+            x = lo + best[1]
+            cuts.append((x, best[0] >= 0.2 * h))
+        return cuts
+
+    def _recognize(self, crop):
+        """Per-timestep character probabilities for one line crop."""
+        h, w = crop.shape[:2]
+
+        def run(c):
+            rw = max(16, min(self.MAX_REC_W,
+                             int(round(48.0 * c.shape[1] / h))))
+            img = cv2.resize(c, (rw, 48)).astype(np.float32)
+            img = img.transpose(2, 0, 1) / 255.0
+            img = (img - 0.5) / 0.5
+            return self.rec.run(None, {self._rin:
+                                       img[None].astype(np.float32)})[0][0]
+        if 48.0 * w / h <= self.MAX_REC_W:
+            return run(crop)
+        # pieces a little under the cap; every piece keeps the same scale,
+        # so the joined timesteps still map linearly onto the crop
+        cuts = self._cut_points(crop, max(1, int(0.8 * self.MAX_REC_W
+                                                 * h / 48.0)))
+        xs = [0] + [c[0] for c in cuts] + [w]
+        parts = [np.array(run(crop[:, a:b])) for a, b in zip(xs, xs[1:])
+                 if b > a]
+        for (_, gap), left, right in zip(cuts, parts, parts[1:]):
+            if not gap:
+                continue
+            # the word gap we cut through is gone from both pieces: put
+            # the space back on a blank step beside the cut
+            for row in (left[-1], right[0]):
+                if int(row.argmax()) == 0:
+                    row[:] = 0.0
+                    row[-1] = 1.0
+                    break
+        return np.concatenate(parts)
+
     def _read_line(self, crop):
         """Recognize one text-line crop (BGR) -> one (text, mean
         confidence, char timesteps, total timesteps) per SPACE_THRESHOLDS
@@ -5867,13 +5933,8 @@ class OnnxOcrBackend(OcrBackend):
         h, w = crop.shape[:2]
         if h < 2 or w < 2:
             return []
-        rw = max(16, min(2000, int(round(48.0 * w / h))))
-        img = cv2.resize(crop, (rw, 48)).astype(np.float32)
-        img = img.transpose(2, 0, 1) / 255.0
-        img = (img - 0.5) / 0.5
         try:
-            y = self.rec.run(None, {self._rin:
-                                    img[None].astype(np.float32)})[0][0]
+            y = self._recognize(crop)
         except Exception:
             return []
         out = []
@@ -5910,34 +5971,73 @@ class OnnxOcrBackend(OcrBackend):
             i = j
         return out
 
-    def read(self, frame):
-        """OcrWords: the primary reading (tight crop, most eager word
-        breaks), plus alternatives with fewer breaks — from a taller crop
-        when something is drawn below the line. Word boxes always use the
-        tight line box, so the readings line up."""
+    def _line_boxes(self, frame, side=DET_SIDE):
         H, W = frame.shape[:2]
         boxes = []
-        for x1, y1, x2, y2, _ in self._detect(frame):
+        for x1, y1, x2, y2, _ in self._detect(frame, side):
             b = (max(0, int(x1)), max(0, int(y1)),
                  min(W, int(x2)), min(H, int(y2)))
             if b[2] - b[0] >= 6 and b[3] - b[1] >= 6:
                 boxes.append(b)
-        n_alt = len(self.SPACE_THRESHOLDS)
-        primary, alts = [], [[] for _ in range(n_alt)]
-        for b in boxes:
-            x1, y1, x2, y2 = b
-            tight = self._read_line(frame[y1:y2, x1:x2])
-            if not tight:
-                continue
-            others = tight[1:]
-            yb = self._tall_bottom(frame, b, boxes)
-            if yb is not None:
-                others = self._read_line(frame[y1:yb, x1:x2]) or others
-            first = self._split_words(*tight[0], b)
-            primary.extend(first)
-            for k in range(n_alt):
-                alts[k].extend(self._split_words(*others[k], b)
-                               if k < len(others) else first)
+        return boxes
+
+    def _read_box(self, frame, b, boxes):
+        """Word lists for one line: [primary, one per SPACE_THRESHOLDS
+        entry], or None when nothing was read."""
+        x1, y1, x2, y2 = b
+        tight = self._read_line(frame[y1:y2, x1:x2])
+        if not tight:
+            return None
+        others = tight[1:]
+        yb = self._tall_bottom(frame, b, boxes)
+        if yb is not None:
+            others = self._read_line(frame[y1:yb, x1:x2]) or others
+        first = self._split_words(*tight[0], b)
+        return [first] + [self._split_words(*others[k], b)
+                          if k < len(others) else first
+                          for k in range(len(self.SPACE_THRESHOLDS))]
+
+    def read(self, frame):
+        """OcrWords: the primary reading (tight crop, most eager word
+        breaks), plus alternatives with fewer breaks — from a taller crop
+        when something is drawn below the line. Word boxes always use the
+        tight line box, so the readings line up.
+
+        HIGH-RESOLUTION FRAMES get a second, finer search for lines: at
+        960 px, 14 px text on a 4K frame is under 4 px tall and was not
+        found at all. The finer pass only adds. Lines the normal pass
+        missed join every reading; lines it boxed differently become extra
+        alternatives, never replacements."""
+        boxes = self._line_boxes(frame)
+        long_side = max(frame.shape[:2])
+        fine = []
+        if long_side >= 2.6 * self.DET_SIDE:
+            fine = self._line_boxes(frame, max(2 * self.DET_SIDE,
+                                               long_side // 2))
+        same = {}                       # fine box -> equivalent normal box
+        for f in fine:
+            m = max(boxes, key=lambda b: _iou(f, b), default=None)
+            if m is not None and _iou(f, m) >= 0.6:
+                same[f] = m
+        def inside(f, b):
+            ow = min(f[2], b[2]) - max(f[0], b[0])
+            oh = min(f[3], b[3]) - max(f[1], b[1])
+            return (max(0, ow) * max(0, oh)
+                    / float((f[2] - f[0]) * (f[3] - f[1])))
+        new = [f for f in fine if f not in same
+               and all(inside(f, b) < 0.3 and inside(b, f) < 0.3
+                       for b in boxes)]
+        read = {b: self._read_box(frame, b, boxes) for b in boxes}
+        for f in fine:
+            if f not in same:
+                read[f] = self._read_box(frame, f, fine)
+        layers = [boxes + new]
+        if len(new) + len(same) < len(fine):
+            layers.append([same.get(f, f) for f in fine])
+        readings = [[w for b in lay if read[b] for w in read[b][k]]
+                    for lay in layers
+                    for k in range(1 + len(self.SPACE_THRESHOLDS))]
+        primary, alts = readings[0], readings[1:]
         # identical readings (most frames of plain text) cost nothing more
         keep, seen = [], [[w[0] for w in primary]]
         for a in alts:
@@ -8055,6 +8155,10 @@ def run_scan(args, cb=None):
                    "plates/person/screens also scan an overlapping tile "
                    "grid (small objects; full-frame pass still runs)"
                    % (max(vw, vh), _insz))
+    if vw and texter is not None and tile_mode != "off" and (
+            max(vw, vh) / 960.0 >= 2.6 or tile_mode == "on"):
+        cb.log("      all-text: high-resolution frame, also searching in "
+               "tiles for small text (slower, finds more)")
     # per-window zones: face/plate gating rects are looked up by time in the
     # frame loop via _zones_at(t_now), not fixed once here.
     any_face_zone = any(zp and zp.get("face") for _, _, _, zp in windows_px)
@@ -8290,7 +8394,7 @@ def run_scan(args, cb=None):
             _tsc = _scope_at(t_now)
             _tzr = _tsc.get("anytext")
             for (tx1, ty1, tx2, ty2, tconf) in (
-                    texter.find(frame, detect_scale)
+                    _maybe_tiled(texter.find, frame, 960, tile_mode)
                     if "anytext" in _tsc else []):
                 if _tzr and not in_any_zone((tx1, ty1, tx2, ty2), _tzr):
                     continue

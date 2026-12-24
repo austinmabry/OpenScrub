@@ -2739,11 +2739,11 @@ def test_docker_prefetch_matches_engine_pins():
         "vittrack": (openscrub.VITTRACK_URL, openscrub.VITTRACK_SHA256,
                      "object_tracking_vittrack_2023sep.onnx"),
         "ppdet": (openscrub.PPDET_URL, openscrub.PPDET_SHA256,
-                  "text_detection_ppocrv5_mobile.onnx"),
+                  "text_detection_ppocrv6_small.onnx"),
         "pprec": (openscrub.PPREC_URL, openscrub.PPREC_SHA256,
-                  "text_recognition_ppocrv5_mobile.onnx"),
+                  "text_recognition_ppocrv6_small.onnx"),
         "pprec_yml": (openscrub.PPREC_YML_URL, openscrub.PPREC_YML_SHA256,
-                      "text_recognition_ppocrv5_mobile.yml"),
+                      "text_recognition_ppocrv6_small.yml"),
     }
     # the baked plate model (issue #18) is pinned to the RECOMMENDED
     # plate_models.json entry instead of an engine constant: url + sha256
